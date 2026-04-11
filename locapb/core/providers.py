@@ -1,4 +1,4 @@
-"""LLM provider abstraction. Ollama (local) → OpenRouter (hosted) → rule-only fallback."""
+"""LLM provider abstraction. Ollama → LM Studio → OpenRouter → Direct API → rule-only fallback."""
 
 from __future__ import annotations
 
@@ -14,6 +14,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_OLLAMA_MODEL = "llama3.2:3b"
 DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1"
+# F12: LM Studio defaults
+DEFAULT_LMSTUDIO_URL = "http://localhost:1234/v1"
+DEFAULT_LMSTUDIO_MODEL = "local-model"
 
 
 @dataclass
@@ -25,7 +28,7 @@ class LLMResponse:
 
 
 class LLMProvider:
-    """Tiered LLM provider: tries Ollama (free, local) → OpenRouter (cheap) → returns None."""
+    """Tiered LLM provider: Ollama → LM Studio → OpenRouter → Direct API → None."""
 
     def __init__(
         self,
@@ -34,6 +37,13 @@ class LLMProvider:
         openrouter_api_key: str | None = None,
         openrouter_model: str = "anthropic/claude-3-haiku",
         timeout: float = 30.0,
+        # F12: LM Studio
+        lmstudio_url: str | None = None,
+        lmstudio_model: str = DEFAULT_LMSTUDIO_MODEL,
+        # F12: Direct API (any OpenAI-compatible endpoint)
+        direct_api_url: str | None = None,
+        direct_api_key: str | None = None,
+        direct_api_model: str | None = None,
     ):
         self.ollama_url = ollama_url.rstrip("/")
         self.ollama_model = ollama_model
@@ -41,6 +51,13 @@ class LLMProvider:
         self.openrouter_model = openrouter_model
         self.timeout = timeout
         self._ollama_available: bool | None = None
+        # F12
+        self.lmstudio_url = lmstudio_url.rstrip("/") if lmstudio_url else None
+        self.lmstudio_model = lmstudio_model
+        self._lmstudio_available: bool | None = None
+        self.direct_api_url = direct_api_url.rstrip("/") if direct_api_url else None
+        self.direct_api_key = direct_api_key
+        self.direct_api_model = direct_api_model
 
     async def generate(
         self,
@@ -49,15 +66,36 @@ class LLMProvider:
         max_tokens: int = 500,
         temperature: float = 0.3,
     ) -> LLMResponse | None:
-        """Generate text. Tries Ollama first, falls back to OpenRouter, returns None if both fail."""
+        """Generate text. Tries Ollama → LM Studio → OpenRouter → Direct API → None."""
         # Tier 1: Local Ollama
         result = await self._try_ollama(prompt, system, max_tokens, temperature)
         if result:
             return result
 
+        # Tier 1.5: F12 — LM Studio (OpenAI-compatible local)
+        if self.lmstudio_url:
+            result = await self._try_openai_compatible(
+                prompt, system, max_tokens, temperature,
+                base_url=self.lmstudio_url, model=self.lmstudio_model,
+                provider_name="lmstudio", api_key=None,
+                available_cache="_lmstudio_available",
+            )
+            if result:
+                return result
+
         # Tier 2: OpenRouter
         if self.openrouter_api_key:
             result = await self._try_openrouter(prompt, system, max_tokens, temperature)
+            if result:
+                return result
+
+        # Tier 2.5: F12 — Direct API (any OpenAI-compatible endpoint)
+        if self.direct_api_url and self.direct_api_key:
+            result = await self._try_openai_compatible(
+                prompt, system, max_tokens, temperature,
+                base_url=self.direct_api_url, model=self.direct_api_model or "default",
+                provider_name="direct", api_key=self.direct_api_key,
+            )
             if result:
                 return result
 
@@ -72,13 +110,33 @@ class LLMProvider:
         max_tokens: int = 500,
         temperature: float = 0.3,
     ) -> LLMResponse | None:
-        """Synchronous version of generate. Tries Ollama first."""
+        """Synchronous version. Ollama → LM Studio → OpenRouter → Direct API → None."""
         result = self._try_ollama_sync(prompt, system, max_tokens, temperature)
         if result:
             return result
 
+        # F12: LM Studio sync
+        if self.lmstudio_url:
+            result = self._try_openai_compatible_sync(
+                prompt, system, max_tokens, temperature,
+                base_url=self.lmstudio_url, model=self.lmstudio_model,
+                provider_name="lmstudio", api_key=None,
+            )
+            if result:
+                return result
+
         if self.openrouter_api_key:
             result = self._try_openrouter_sync(prompt, system, max_tokens, temperature)
+            if result:
+                return result
+
+        # F12: Direct API sync
+        if self.direct_api_url and self.direct_api_key:
+            result = self._try_openai_compatible_sync(
+                prompt, system, max_tokens, temperature,
+                base_url=self.direct_api_url, model=self.direct_api_model or "default",
+                provider_name="direct", api_key=self.direct_api_key,
+            )
             if result:
                 return result
 
@@ -240,7 +298,10 @@ class LLMProvider:
 
     async def check_availability(self) -> dict[str, bool]:
         """Check which providers are available."""
-        status: dict[str, bool] = {"ollama": False, "openrouter": False}
+        status: dict[str, bool] = {
+            "ollama": False, "lmstudio": False,
+            "openrouter": False, "direct": False,
+        }
 
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
@@ -249,10 +310,114 @@ class LLMProvider:
         except (httpx.ConnectError, httpx.TimeoutException):
             pass
 
+        # F12: Check LM Studio
+        if self.lmstudio_url:
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    resp = await client.get(f"{self.lmstudio_url}/models")
+                    status["lmstudio"] = resp.status_code == 200
+            except (httpx.ConnectError, httpx.TimeoutException):
+                pass
+
         if self.openrouter_api_key:
             status["openrouter"] = True  # Assume available if key is set
 
+        if self.direct_api_url and self.direct_api_key:
+            status["direct"] = True  # Assume available if configured
+
         return status
+
+    # F12: Generic OpenAI-compatible provider (works for LM Studio, Direct API, etc.)
+
+    async def _try_openai_compatible(
+        self, prompt: str, system: str | None, max_tokens: int, temperature: float,
+        *, base_url: str, model: str, provider_name: str,
+        api_key: str | None = None, available_cache: str | None = None,
+    ) -> LLMResponse | None:
+        """F12: Try any OpenAI-compatible API (LM Studio, Direct, etc.)."""
+        if available_cache and getattr(self, available_cache, None) is False:
+            return None
+
+        try:
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+            messages = []
+            if system:
+                messages.append({"role": "system", "content": system})
+            messages.append({"role": "user", "content": prompt})
+
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model,
+                        "messages": messages,
+                        "max_tokens": max_tokens,
+                        "temperature": temperature,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+
+                if available_cache:
+                    setattr(self, available_cache, True)
+
+                choice = data.get("choices", [{}])[0]
+                return LLMResponse(
+                    text=choice.get("message", {}).get("content", ""),
+                    model=model,
+                    provider=provider_name,
+                    tokens_used=data.get("usage", {}).get("total_tokens", 0),
+                )
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError) as e:
+            logger.debug("%s unavailable: %s", provider_name, e)
+            if available_cache:
+                setattr(self, available_cache, False)
+            return None
+
+    def _try_openai_compatible_sync(
+        self, prompt: str, system: str | None, max_tokens: int, temperature: float,
+        *, base_url: str, model: str, provider_name: str,
+        api_key: str | None = None,
+    ) -> LLMResponse | None:
+        """F12: Synchronous version of _try_openai_compatible."""
+        try:
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+            messages = []
+            if system:
+                messages.append({"role": "system", "content": system})
+            messages.append({"role": "user", "content": prompt})
+
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model,
+                        "messages": messages,
+                        "max_tokens": max_tokens,
+                        "temperature": temperature,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+
+                choice = data.get("choices", [{}])[0]
+                return LLMResponse(
+                    text=choice.get("message", {}).get("content", ""),
+                    model=model,
+                    provider=provider_name,
+                    tokens_used=data.get("usage", {}).get("total_tokens", 0),
+                )
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError) as e:
+            logger.debug("%s unavailable: %s", provider_name, e)
+            return None
 
 
 def create_provider(config_data: dict[str, Any]) -> LLMProvider:
@@ -268,9 +433,27 @@ def create_provider(config_data: dict[str, Any]) -> LLMProvider:
         env_var = openrouter.get("api_key_env", "OPENROUTER_API_KEY")
         api_key = os.environ.get(env_var)
 
+    # F12: LM Studio config
+    lmstudio = providers.get("lmstudio", {})
+    lmstudio_url = lmstudio.get("url") if lmstudio.get("enabled") else None
+
+    # F12: Direct API config
+    direct = providers.get("direct", {})
+    direct_api_url = direct.get("url") if direct.get("enabled") else None
+    direct_api_key = None
+    if direct_api_url:
+        env_var = direct.get("api_key_env", "DIRECT_API_KEY")
+        direct_api_key = os.environ.get(env_var)
+
     return LLMProvider(
         ollama_url=local.get("url", DEFAULT_OLLAMA_URL),
         ollama_model=local.get("model", DEFAULT_OLLAMA_MODEL),
         openrouter_api_key=api_key,
         openrouter_model=openrouter.get("model", "anthropic/claude-3-haiku"),
+        lmstudio_url=lmstudio_url,
+        lmstudio_model=lmstudio.get("model", DEFAULT_LMSTUDIO_MODEL),
+        direct_api_url=direct_api_url,
+        direct_api_key=direct_api_key,
+        direct_api_model=direct.get("model"),
     )
+

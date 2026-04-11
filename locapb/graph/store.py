@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -28,8 +28,9 @@ CREATE TABLE IF NOT EXISTS nodes (
     params          TEXT,
     return_type     TEXT,
     modifiers       TEXT,
-    community_id    INTEGER,
-    risk_score      REAL DEFAULT 0.0 CHECK (risk_score BETWEEN 0.0 AND 1.0),
+    community_id    INTEGER REFERENCES communities(id),
+    risk_score      REAL DEFAULT 0.0,
+    confidence      TEXT DEFAULT 'EXTRACTED',
     extra           TEXT,
     updated_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS edges (
     )),
     line              INTEGER,
     weight            REAL DEFAULT 1.0,
+    confidence        TEXT DEFAULT 'EXTRACTED',
     UNIQUE(source_qualified, target_qualified, kind)
 );
 
@@ -60,8 +62,15 @@ CREATE TABLE IF NOT EXISTS flows (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT,
     entry_point TEXT NOT NULL,
-    criticality REAL DEFAULT 0.0 CHECK (criticality BETWEEN 0.0 AND 1.0),
-    node_chain  TEXT NOT NULL
+    criticality REAL DEFAULT 0.0,
+    node_chain  TEXT,
+    created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS flow_memberships (
+    node_id INTEGER REFERENCES nodes(id),
+    flow_id INTEGER REFERENCES flows(id),
+    PRIMARY KEY (node_id, flow_id)
 );
 
 CREATE TABLE IF NOT EXISTS communities (
@@ -69,15 +78,14 @@ CREATE TABLE IF NOT EXISTS communities (
     name       TEXT,
     label      TEXT,
     cohesion   REAL DEFAULT 0.0,
-    node_count INTEGER DEFAULT 0,
-    file_count INTEGER DEFAULT 0
+    size       INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS file_meta (
     file_path  TEXT PRIMARY KEY,
     hash       TEXT NOT NULL,
+    mtime      REAL,
     language   TEXT,
-    node_count INTEGER DEFAULT 0,
     parsed_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -121,6 +129,7 @@ class Node:
     modifiers: str | None = None
     community_id: int | None = None
     risk_score: float = 0.0
+    confidence: str = "EXTRACTED"
     extra: str | None = None
 
     @classmethod
@@ -162,8 +171,7 @@ class Community:
     name: str | None
     label: str | None
     cohesion: float
-    node_count: int
-    file_count: int
+    size: int
 
 
 class GraphStore:
@@ -343,13 +351,22 @@ class GraphStore:
         targets: list[str],
         depth: int = 2,
         limit: int = 200,
+        detail_level: str = "standard",
     ) -> ImpactResult:
-        """BFS blast-radius query using recursive CTE. Returns callers + callees."""
+        """BFS blast-radius query using recursive CTE. Returns callers + callees.
+
+        F6: detail_level controls token output size (CRG §5.5):
+          - "standard": full results with all node details
+          - "minimal": top 5 per direction, ~100 tokens vs ~800
+        """
         if not targets:
             return ImpactResult(seeds=[], forward=[], backward=[])
 
         seeds = [n for t in targets if (n := self.get_node(t))]
         placeholders = ",".join("?" * len(targets))
+
+        # In minimal mode, reduce BFS limit
+        effective_limit = min(limit, 10) if detail_level == "minimal" else limit
 
         # Forward BFS (callees)
         forward_rows = self.conn.execute(
@@ -366,7 +383,7 @@ class GraphStore:
                 JOIN bfs ON n.qualified_name = bfs.qn
                 LIMIT ?
             """,
-            targets + [depth, limit],
+            targets + [depth, effective_limit],
         ).fetchall()
 
         # Backward BFS (callers)
@@ -384,11 +401,16 @@ class GraphStore:
                 JOIN bfs ON n.qualified_name = bfs.qn
                 LIMIT ?
             """,
-            targets + [depth, limit],
+            targets + [depth, effective_limit],
         ).fetchall()
 
         forward = [Node.from_row(r) for r in forward_rows]
         backward = [Node.from_row(r) for r in backward_rows]
+
+        # F6: In minimal mode, truncate to top 5 per direction for token savings
+        if detail_level == "minimal":
+            forward = forward[:5]
+            backward = backward[:5]
 
         return ImpactResult(
             seeds=seeds,
@@ -428,16 +450,16 @@ class GraphStore:
 
     # --- File Metadata ---
 
-    def upsert_file_meta(self, file_path: str, hash: str, language: str | None = None, node_count: int = 0) -> None:
+    def upsert_file_meta(self, file_path: str, hash: str, language: str | None = None, mtime: float | None = None) -> None:
         self.conn.execute(
-            """INSERT INTO file_meta (file_path, hash, language, node_count, parsed_at)
+            """INSERT INTO file_meta (file_path, hash, mtime, language, parsed_at)
                VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
                ON CONFLICT(file_path) DO UPDATE SET
-                   hash=excluded.hash, language=excluded.language,
-                   node_count=excluded.node_count,
+                   hash=excluded.hash, mtime=excluded.mtime,
+                   language=excluded.language,
                    parsed_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
             """,
-            (file_path, hash, language, node_count),
+            (file_path, hash, mtime, language),
         )
         self.conn.commit()
 
@@ -464,20 +486,17 @@ class GraphStore:
         label: str | None = None,
         cohesion: float = 0.0,
     ) -> None:
-        node_count = self.conn.execute(
+        size = self.conn.execute(
             "SELECT COUNT(*) FROM nodes WHERE community_id = ?", (community_id,)
         ).fetchone()[0]
-        file_count = self.conn.execute(
-            "SELECT COUNT(DISTINCT file_path) FROM nodes WHERE community_id = ?", (community_id,)
-        ).fetchone()[0]
         self.conn.execute(
-            """INSERT INTO communities (id, name, label, cohesion, node_count, file_count)
-               VALUES (?, ?, ?, ?, ?, ?)
+            """INSERT INTO communities (id, name, label, cohesion, size)
+               VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                    name=excluded.name, label=excluded.label, cohesion=excluded.cohesion,
-                   node_count=excluded.node_count, file_count=excluded.file_count
+                   size=excluded.size
             """,
-            (community_id, name, label, cohesion, node_count, file_count),
+            (community_id, name, label, cohesion, size),
         )
         self.conn.commit()
 
@@ -488,17 +507,16 @@ class GraphStore:
         if row:
             return Community(
                 id=row["id"], name=row["name"], label=row["label"],
-                cohesion=row["cohesion"], node_count=row["node_count"],
-                file_count=row["file_count"],
+                cohesion=row["cohesion"], size=row["size"],
             )
         return None
 
     def get_all_communities(self) -> list[Community]:
-        rows = self.conn.execute("SELECT * FROM communities ORDER BY node_count DESC").fetchall()
+        rows = self.conn.execute("SELECT * FROM communities ORDER BY size DESC").fetchall()
         return [
             Community(
                 id=r["id"], name=r["name"], label=r["label"],
-                cohesion=r["cohesion"], node_count=r["node_count"], file_count=r["file_count"],
+                cohesion=r["cohesion"], size=r["size"],
             )
             for r in rows
         ]

@@ -79,8 +79,17 @@ def build(path: str, force: bool) -> None:
     click.echo(f"  Total nodes:   {stats['total_nodes']}")
     click.echo(f"  Total edges:   {stats['total_edges']}")
 
-    # Community detection
+    # Cross-file call resolution
     click.echo()
+    click.echo("Resolving cross-file calls...")
+    from locapb.graph.resolver import resolve_calls
+    resolve_stats = resolve_calls(graph)
+    click.echo(f"  Resolved: {resolve_stats['resolved']} | "
+              f"Inferred: {resolve_stats['inferred']} | "
+              f"Ambiguous: {resolve_stats['ambiguous']} | "
+              f"Unresolvable: {resolve_stats['unresolvable']}")
+
+    # Community detection
     click.echo("Detecting communities...")
     from locapb.graph.communities import detect_communities
     num_communities = detect_communities(graph)
@@ -98,7 +107,13 @@ def build(path: str, force: bool) -> None:
     flow_count = detect_and_store_flows(graph)
     click.echo(f"  Flows: {flow_count}")
 
-    # Generate skills
+    # God nodes
+    from locapb.graph.god_nodes import get_god_nodes
+    gods = get_god_nodes(graph, top_n=5)
+    if gods:
+        click.echo(f"  God nodes: {', '.join(g['name'] for g in gods)}")
+
+    # Generate skills + GRAPH_REPORT
     click.echo()
     click.echo("Generating skill files...")
     from locapb.memory.store import MemoryStore
@@ -107,12 +122,66 @@ def build(path: str, force: bool) -> None:
     memory = MemoryStore(workspace.memory_db_path)
     gen = SkillGenerator(graph, memory, workspace.skills_dir)
     skill_stats = gen.generate_all(trigger="build")
+
+    # GRAPH_REPORT.md (graphify pattern)
+    from locapb.skills.report import generate_graph_report
+    generate_graph_report(graph, workspace.skills_dir)
+    skill_stats["generated"].append("GRAPH_REPORT.md")
+    skill_stats["count"] += 1
+
     click.echo(f"  Generated: {skill_stats['count']} skill files")
     for fname in skill_stats["generated"]:
         click.echo(f"    - {fname}")
 
     memory.close()
     graph.close()
+
+
+@main.command()
+@click.option("--path", type=click.Path(exists=True), default=".", help="Project root path")
+@click.option("--since", default="HEAD~1", help="Git ref to compare against")
+@click.option("--use-llm", is_flag=True, help="Use local LLM (Ollama) to understand changes")
+def learn(path: str, since: str, use_llm: bool) -> None:
+    """Learn from code changes. Reads git diff → maps to graph → stores to memory.
+
+    This is the core learning loop. After working on code, run this to teach
+    locapb what changed and what it means. Next session starts with context
+    instead of re-reading code.
+    """
+    from locapb.core.providers import create_provider
+    from locapb.graph.store import GraphStore
+    from locapb.memory.learning import learn_from_changes
+    from locapb.memory.store import MemoryStore
+    from locapb.memory.vectors import create_vector_backend
+
+    workspace = _get_workspace(path)
+    config = load_config(workspace_path=workspace.repo_path)
+    graph = GraphStore(workspace.graph_db_path)
+    memory = MemoryStore(workspace.memory_db_path)
+    vectors = create_vector_backend(workspace.workspace_dir)
+
+    provider = create_provider(config.data) if use_llm else None
+
+    click.echo(f"Learning from changes (since {since})...")
+    stats = learn_from_changes(
+        repo_path=workspace.repo_path,
+        graph=graph,
+        memory=memory,
+        vectors=vectors,
+        provider=provider,
+        since=since,
+    )
+
+    click.echo(f"  Files changed:      {stats['files_changed']}")
+    click.echo(f"  Functions changed:   {stats['functions_changed']}")
+    click.echo(f"  Functions affected:  {stats['functions_affected']}")
+    click.echo(f"  Documents stored:    {stats['documents_stored']}")
+    click.echo(f"  Facts stored:        {stats['facts_stored']}")
+    click.echo(f"  Summary generated:   {stats['summary_generated']}")
+    click.echo(f"  Graph updated:       {stats['graph_updated']}")
+
+    graph.close()
+    memory.close()
 
 
 @main.command()
@@ -227,6 +296,118 @@ def gain(path: str) -> None:
 
     graph.close()
     memory.close()
+
+
+@main.command(name="hook-context")
+@click.option("--event", type=click.Choice(["pre", "post", "stop"]), required=True)
+@click.option("--tool", default="")
+@click.option("--cwd", default=".")
+def hook_context(event: str, tool: str, cwd: str) -> None:
+    """Handle hook events from AI agents (called by locapb-hook.cjs).
+
+    pre:  inject graph/memory context before tool calls
+    post: detect git mutations → trigger incremental learning
+    stop: flush pending memory → run session learning
+    """
+    import sys
+
+    # Read tool input from stdin (JSON from hook script)
+    stdin_data = ""
+    if not sys.stdin.isatty():
+        stdin_data = sys.stdin.read()
+
+    workspace = Workspace.detect(Path(cwd))
+    if not workspace or not workspace.is_initialized():
+        return
+
+    if event == "stop":
+        # Session ended — run full learning loop
+        from locapb.core.providers import create_provider
+        from locapb.graph.store import GraphStore
+        from locapb.memory.learning import learn_from_changes
+        from locapb.memory.store import MemoryStore
+        from locapb.memory.vectors import create_vector_backend
+
+        config = load_config(workspace_path=workspace.repo_path)
+        graph = GraphStore(workspace.graph_db_path)
+        memory = MemoryStore(workspace.memory_db_path)
+        vectors = create_vector_backend(workspace.workspace_dir)
+        provider = create_provider(config.data)
+
+        learn_from_changes(
+            repo_path=workspace.repo_path,
+            graph=graph,
+            memory=memory,
+            vectors=vectors,
+            provider=provider,
+        )
+        graph.close()
+        memory.close()
+
+    elif event == "post":
+        # After Bash tool — check if git mutation happened
+        if tool == "Bash" and stdin_data:
+            try:
+                data = json.loads(stdin_data)
+                tool_input = data.get("tool_input", {})
+                cmd = str(tool_input.get("command", ""))
+                # Detect git mutations
+                if any(kw in cmd for kw in ("git commit", "git merge", "git pull", "git rebase")):
+                    from locapb.graph.store import GraphStore
+                    from locapb.memory.learning import learn_from_changes
+                    from locapb.memory.store import MemoryStore
+                    from locapb.memory.vectors import create_vector_backend
+
+                    config = load_config(workspace_path=workspace.repo_path)
+                    graph = GraphStore(workspace.graph_db_path)
+                    memory = MemoryStore(workspace.memory_db_path)
+                    vectors = create_vector_backend(workspace.workspace_dir)
+
+                    learn_from_changes(
+                        repo_path=workspace.repo_path,
+                        graph=graph,
+                        memory=memory,
+                        vectors=vectors,
+                    )
+                    graph.close()
+                    memory.close()
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+    elif event == "pre":
+        # F7: Before tool call — inject graph context for file read/edit tools
+        if tool in ("Read", "Edit", "Write", "Grep", "Glob"):
+            try:
+                from locapb.graph.store import GraphStore
+
+                data = json.loads(stdin_data) if stdin_data else {}
+                tool_input = data.get("tool_input", {})
+
+                # Extract file path from tool input
+                file_path = tool_input.get("file_path") or tool_input.get("path") or ""
+                if not file_path:
+                    return
+
+                if not workspace.graph_db_path.exists():
+                    return
+
+                graph = GraphStore(workspace.graph_db_path)
+                # Find nodes in the file being read/edited
+                nodes = graph.get_nodes_by_file(str(file_path))
+                if nodes:
+                    context_parts = []
+                    for n in nodes[:5]:
+                        callers = graph.get_callers(n.qualified_name)
+                        tests = graph.get_tests_for(n.qualified_name)
+                        context_parts.append(
+                            f"• {n.name} ({n.kind}) risk={n.risk_score:.1f} "
+                            f"callers={len(callers)} tests={len(tests)}"
+                        )
+                    context = "locapb context for " + file_path + ":\n" + "\n".join(context_parts)
+                    print(json.dumps({"context": context}))
+                graph.close()
+            except Exception:
+                pass
 
 
 @main.command()

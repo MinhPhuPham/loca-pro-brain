@@ -111,7 +111,7 @@ class SkillGenerator:
             lines.append("## Modules")
             for c in communities[:10]:
                 lines.append(f"- **{c.name or f'Community {c.id}'}**: "
-                            f"{c.node_count} nodes, {c.file_count} files "
+                            f"{c.size} nodes "
                             f"(cohesion: {c.cohesion:.2f})")
         else:
             # Fallback: group by directory
@@ -335,7 +335,7 @@ class SkillGenerator:
         ).fetchall()
 
         lines = [f"# {community.name or f'Community {community.id}'}", ""]
-        lines.append(f"**{community.node_count} nodes**, **{community.file_count} files**, "
+        lines.append(f"**{community.size} nodes**, "
                     f"cohesion: {community.cohesion:.2f}")
         lines.append("")
 

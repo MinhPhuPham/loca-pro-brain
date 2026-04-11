@@ -18,6 +18,53 @@ from locapb.memory.vectors import VectorBackend
 
 logger = logging.getLogger(__name__)
 
+# F9: CRG §4.8 — named workflow prompts to guide LLM tool-chaining
+WORKFLOW_TEMPLATES = {
+    "bug_fix": [
+        "1. Call locapb_analyze(task='{task}')",
+        "2. Read target function source and callers from graph context",
+        "3. Apply fix following conventions from skills",
+        "4. Add/update tests (check locapb's test gap warnings)",
+        "5. Call locapb_feedback(outcome='success|failure')",
+    ],
+    "feature": [
+        "1. Call locapb_plan(task='{task}')",
+        "2. Review generated plan steps",
+        "3. Execute each step with locapb_execute_step",
+        "4. Call locapb_feedback after completion",
+    ],
+    "refactor": [
+        "1. Call locapb_analyze(task='{task}')",
+        "2. Review blast radius and callers",
+        "3. Refactor in dependency order (callees first)",
+        "4. Verify all callers still work",
+        "5. Call locapb_feedback(outcome='success|failure')",
+    ],
+    "debug": [
+        "1. Call locapb_analyze(task='{task}')",
+        "2. Call locapb_memory_search for similar past issues",
+        "3. Trace execution flow from entry point",
+        "4. Call locapb_feedback after resolution",
+    ],
+    "review": [
+        "1. Call locapb_analyze(task='{task}')",
+        "2. Check risk scores and test coverage",
+        "3. Review god nodes and blast radius",
+        "4. Report findings",
+    ],
+    "question": [
+        "1. Call locapb_analyze(task='{task}')",
+        "2. Use graph context and memory to answer",
+        "3. Reference skill files for conventions",
+    ],
+    "deploy": [
+        "1. Call locapb_analyze(task='{task}')",
+        "2. Check risk zones for untested code",
+        "3. Review recent changes with locapb_graph_diff",
+        "4. Call locapb_feedback after deployment",
+    ],
+}
+
 
 class BrainRouter:
     """Main orchestrator: analyze() pipeline connecting all 4 engines.
@@ -68,12 +115,17 @@ class BrainRouter:
             )
 
         # Step 4: Gather memory context (~15ms)
+        from locapb.memory.hierarchy import infer_room_from_intent
+        room = infer_room_from_intent(intent)
+
         memory_ctx = self.memory_stack.gather(
             categories=intent.decision_categories(),
             keywords=intent.keywords,
             target_communities=intent.target_communities,
             task_type=intent.task_type,
             targets=intent.targets[:5],
+            wing="workspace",
+            room=room,
         )
 
         # Step 5: Select skills (~3ms)
@@ -90,13 +142,16 @@ class BrainRouter:
             total_budget=2000,
         )
 
-        # Log prompt
-        self.memory.log_prompt(
+        # Include suggested workflow (F9)
+        result.suggested_workflow = WORKFLOW_TEMPLATES.get(intent.task_type, WORKFLOW_TEMPLATES["bug_fix"])
+
+        # Post-prompt learning: extract decisions/entities/facts automatically
+        from locapb.brain.post_prompt import post_prompt_learning
+        post_prompt_learning(
             user_input=task,
-            task_type=intent.task_type,
-            intent_json=str(intent.to_dict()),
-            files_touched=[n.file_path for n in (impact.seeds if impact else [])],
-            nodes_involved=intent.targets[:10],
+            memory=self.memory,
+            graph=self.graph,
+            vectors=self.vectors,
         )
 
         return result
@@ -114,4 +169,5 @@ class BrainRouter:
             "workflow": "execute_now" if size == "small" else "plan_then_execute" if size == "medium" else "full_planning",
             "targets_found": len(intent.targets),
             "confidence": intent.confidence,
+            "suggested_workflow": WORKFLOW_TEMPLATES.get(intent.task_type, WORKFLOW_TEMPLATES["bug_fix"]),
         }

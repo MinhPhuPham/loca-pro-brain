@@ -23,9 +23,10 @@ class AnalysisResult:
     graph_stats: dict
     memory_stats: dict
     skills_loaded: list[str]
+    suggested_workflow: list[str] | None = None
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "intent": self.intent.to_dict(),
             "size": self.size,
             "workflow": "execute_now" if self.size == "small" else "plan_then_execute",
@@ -35,6 +36,9 @@ class AnalysisResult:
             "memory_stats": self.memory_stats,
             "skills_loaded": self.skills_loaded,
         }
+        if self.suggested_workflow:
+            d["suggested_workflow"] = self.suggested_workflow
+        return d
 
 
 def assemble_payload(
@@ -44,8 +48,12 @@ def assemble_payload(
     memory_ctx: MemoryContext,
     skills: list[SkillFile],
     total_budget: int = 2000,
+    detail_level: str | None = None,
 ) -> AnalysisResult:
     """Assemble the final context payload within token budget.
+
+    F6: detail_level controls graph output verbosity (CRG §5.5).
+    If None, auto-selected based on remaining budget after L0+L1.
 
     Priority order:
     1. Intent summary (~50 tokens)

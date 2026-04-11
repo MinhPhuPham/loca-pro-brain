@@ -137,8 +137,8 @@ class LocapbServer:
                 # --- GRAPH (9) ---
                 Tool(name="locapb_graph_search", description="Search code graph for functions/classes by name.", inputSchema={
                     "type": "object", "properties": {"pattern": {"type": "string"}, "kind": {"type": "string"}, "limit": {"type": "integer", "default": 20}}, "required": ["pattern"]}),
-                Tool(name="locapb_graph_impact", description="Get blast radius: callers, callees, tests for a target.", inputSchema={
-                    "type": "object", "properties": {"target": {"type": "string"}, "depth": {"type": "integer", "default": 2}, "limit": {"type": "integer", "default": 50}}, "required": ["target"]}),
+                Tool(name="locapb_graph_impact", description="Get blast radius: callers, callees, tests for a target. Use detail_level='minimal' for compact output.", inputSchema={
+                    "type": "object", "properties": {"target": {"type": "string"}, "depth": {"type": "integer", "default": 2}, "limit": {"type": "integer", "default": 50}, "detail_level": {"type": "string", "enum": ["standard", "minimal"], "default": "standard"}}, "required": ["target"]}),
                 Tool(name="locapb_graph_risk", description="Get risk score for a node.", inputSchema={
                     "type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]}),
                 Tool(name="locapb_graph_flows", description="List execution flows sorted by criticality.", inputSchema={
@@ -304,6 +304,21 @@ class LocapbServer:
         recent = self.memory.get_recent_prompts(limit=1)
         if recent:
             self.memory.update_prompt_outcome(recent[0].id, args["outcome"], args.get("note"))
+
+            # Reinforce/weaken patterns based on outcome
+            if recent[0].task_type:
+                patterns = self.memory.get_patterns(task_type=recent[0].task_type)
+                for p in patterns:
+                    if args["outcome"] == "success":
+                        new_eff = min(1.0, p.effectiveness + 0.1)
+                    elif args["outcome"] == "failed":
+                        new_eff = max(0.0, p.effectiveness - 0.15)
+                    else:
+                        continue
+                    self.memory.update_pattern(p.id, effectiveness=new_eff, hit_count=p.hit_count + 1)
+                    if new_eff < 0.2 and p.hit_count >= 5:
+                        self.memory.archive_pattern(p.id)
+
         return {"recorded": True, "outcome": args["outcome"]}
 
     async def _handle_remember(self, args: dict) -> dict:
@@ -337,7 +352,10 @@ class LocapbServer:
                 target = search[0].qualified_name
             else:
                 return {"error": f"Node not found: {target}"}
-        impact = self.graph.get_impact_radius([target], depth=args.get("depth", 2), limit=args.get("limit", 50))
+        impact = self.graph.get_impact_radius(
+            [target], depth=args.get("depth", 2), limit=args.get("limit", 50),
+            detail_level=args.get("detail_level", "standard"),
+        )
         tests = self.graph.get_tests_for(target)
         return {
             "target": target,
@@ -375,7 +393,7 @@ class LocapbServer:
         if not community:
             return {"error": "Community not found"}
         members = self.graph.conn.execute("SELECT qualified_name, kind, name, file_path FROM nodes WHERE community_id = ? LIMIT 50", (args["community_id"],)).fetchall()
-        return {"id": community.id, "name": community.name, "cohesion": community.cohesion, "node_count": community.node_count, "file_count": community.file_count, "members": [{"name": m["name"], "kind": m["kind"], "file": m["file_path"]} for m in members]}
+        return {"id": community.id, "name": community.name, "cohesion": community.cohesion, "size": community.size, "members": [{"name": m["name"], "kind": m["kind"], "file": m["file_path"]} for m in members]}
 
     async def _handle_graph_tests(self, args: dict) -> dict:
         target = args["target"]
@@ -389,7 +407,7 @@ class LocapbServer:
         stats = self.graph.get_stats()
         langs = self.graph.get_language_distribution()
         communities = self.graph.get_all_communities()
-        return {"stats": stats, "languages": langs, "communities": [{"id": c.id, "name": c.name, "nodes": c.node_count, "files": c.file_count, "cohesion": c.cohesion} for c in communities]}
+        return {"stats": stats, "languages": langs, "communities": [{"id": c.id, "name": c.name, "size": c.size, "cohesion": c.cohesion} for c in communities]}
 
     async def _handle_graph_diff(self, args: dict) -> dict:
         changed = self.workspace.get_changed_files(args.get("base", "HEAD~1"))
@@ -444,17 +462,37 @@ class LocapbServer:
         return {"files": files, "count": len(files)}
 
     async def _handle_skill_search(self, args: dict) -> dict:
+        """F8: Skill search with llm-wiki weighted scoring formula."""
         query = args["query"].lower()
+        tokens = query.split()
         results = []
         if self.workspace.skills_dir.exists():
             for f in self.workspace.skills_dir.rglob("*.md"):
                 content = f.read_text()
-                if query in content.lower():
+                content_lower = content.lower()
+                title = f.stem.lower()
+
+                # F8: llm-wiki scoring: +100 exact phrase in title, +50 exact in body,
+                # +20 per token in title, +10 per token in body
+                score = 0
+                if query in title:
+                    score += 100
+                if query in content_lower:
+                    score += 50
+                for t in tokens:
+                    if t in title:
+                        score += 20
+                    if t in content_lower:
+                        score += 10
+
+                if score > 0:
                     rel = str(f.relative_to(self.workspace.skills_dir))
-                    # Find matching lines
                     matches = [line.strip() for line in content.split("\n") if query in line.lower()][:3]
-                    results.append({"path": rel, "matches": matches})
-        return {"results": results, "count": len(results)}
+                    results.append({"path": rel, "matches": matches, "score": score})
+
+        # Sort by score descending (most relevant first)
+        results.sort(key=lambda r: r["score"], reverse=True)
+        return {"results": results[:20], "count": len(results)}
 
     # --- WORKSPACE ---
 

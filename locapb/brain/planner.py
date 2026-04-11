@@ -148,8 +148,9 @@ def save_plan(
     steps: list[PlanStep],
     intent: Intent,
     memory: MemoryStore,
+    skills_dir: Any = None,
 ) -> str:
-    """Save a plan to memory and return the plan ID."""
+    """Save a plan to memory and as a skill file. Returns the plan ID."""
     size = "big" if len(steps) > 6 else "medium"
     plan_id = memory.create_plan(
         title=title,
@@ -158,4 +159,53 @@ def save_plan(
         size=size,
         intent_json=json.dumps(intent.to_dict()),
     )
+
+    # F10: Also save as a skill file for persistence across sessions
+    if skills_dir:
+        _save_plan_as_skill(plan_id, title, steps, skills_dir)
+
     return plan_id
+
+
+def _save_plan_as_skill(
+    plan_id: str,
+    title: str,
+    steps: list[PlanStep],
+    skills_dir: Any,
+) -> None:
+    """F10: Save plan as markdown skill file for cross-session persistence.
+
+    Plans in memory.db are only accessible via locapb_memory_* tools.
+    Saving as skills/plans/{plan_id}.md makes them discoverable via
+    locapb_skill_list and locapb_skill_search.
+    """
+    from pathlib import Path
+
+    plans_dir = Path(skills_dir) / "plans"
+    plans_dir.mkdir(parents=True, exist_ok=True)
+
+    lines = [f"# Plan: {title}", f"ID: {plan_id}", ""]
+    for step in steps:
+        risk_val = step.risk if isinstance(step, PlanStep) else step.get("risk", 0)
+        risk_badge = "🔴" if risk_val > 0.5 else "🟡" if risk_val > 0.2 else "🟢"
+
+        desc = step.description if isinstance(step, PlanStep) else step.get("description", "")
+        files = step.files if isinstance(step, PlanStep) else step.get("files", [])
+        funcs = step.functions if isinstance(step, PlanStep) else step.get("functions", [])
+        step_num = step.step if isinstance(step, PlanStep) else step.get("step", 0)
+
+        lines.append(f"## Step {step_num}: {desc}")
+        if files:
+            lines.append(f"Files: {', '.join(files)}")
+        if funcs:
+            lines.append(f"Functions: {', '.join(funcs)}")
+        lines.append(f"Risk: {risk_badge} {risk_val:.2f}")
+        lines.append("")
+
+    try:
+        # Use first 8 chars of plan_id for filename
+        slug = plan_id[:8] if len(plan_id) > 8 else plan_id
+        (plans_dir / f"{slug}.md").write_text("\n".join(lines))
+    except Exception:
+        logger.debug("Could not save plan as skill file", exc_info=True)
+

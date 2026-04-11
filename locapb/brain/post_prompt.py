@@ -67,9 +67,22 @@ def post_prompt_learning(
         nodes_involved=nodes_involved[:20],
     )
 
-    # Step 2: Store extracted decisions
+    # Step 2: Store extracted decisions (with hierarchy + duplicate detection)
+    from locapb.memory.hierarchy import (
+        infer_room, classify_wing, classify_hall,
+        compute_importance, check_duplicate,
+    )
+
     for d in extraction.decisions:
-        # Check for superseding: does this contradict an existing active decision?
+        wing = classify_wing()
+        room = infer_room(d.decision)
+        hall = classify_hall("decision")
+
+        # Duplicate detection: skip if >90% similar exists in same wing/room
+        if vectors and check_duplicate(d.decision, wing, room, vectors):
+            continue
+
+        # Check for superseding
         existing = memory.find_decision_by_topic(d.topic)
         if existing and existing.decision != d.decision:
             memory.supersede_decision(existing.id)
@@ -77,13 +90,15 @@ def post_prompt_learning(
             if vectors:
                 vectors.update_metadata(f"decision_{existing.id}", {"status": "superseded"})
 
+        importance = compute_importance("decision", d.confidence, d.category)
+
         dec_id = memory.store_decision(
             topic=d.topic,
             category=d.category,
             decision=d.decision,
             rationale=d.rationale,
-            source_prompt=prompt_id,
             confidence=d.confidence,
+            importance=importance,
         )
 
         if vectors:
@@ -91,10 +106,14 @@ def post_prompt_learning(
                 id=f"decision_{dec_id}",
                 document=d.decision,
                 metadata={
+                    "wing": wing,
+                    "hall": hall,
+                    "room": room,
                     "type": "decision",
                     "topic": d.topic,
                     "category": d.category,
                     "status": "active",
+                    "importance": importance,
                 },
             )
         stats["decisions_extracted"] += 1
@@ -116,7 +135,7 @@ def post_prompt_learning(
             predicate=f.predicate,
             object=f.object,
             confidence=f.confidence,
-            source_prompt=prompt_id,
+            source_doc=None,
         )
 
         if vectors:

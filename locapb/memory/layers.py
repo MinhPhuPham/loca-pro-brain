@@ -9,6 +9,13 @@ from typing import Any
 from locapb.memory.store import MemoryStore
 from locapb.memory.vectors import VectorBackend
 
+MEMORY_PROTOCOL = """## Memory Protocol
+1. ALWAYS call locapb_analyze first — it loads L0+L1+L2 automatically
+2. BEFORE guessing about past decisions: call locapb_memory_search
+3. WHEN facts change: use locapb_remember (auto-invalidates old facts)
+4. AFTER task completion: locapb_feedback reports outcome — patterns learn
+5. FOR historical context: locapb_memory_facts with subject query"""
+
 
 @dataclass
 class MemoryContext:
@@ -54,28 +61,51 @@ class MemoryStack:
         self.identity_path = workspace_path / "identity.md"
 
     def get_l0(self) -> str:
-        """L0: Workspace Identity (~50 tokens). ALWAYS loaded.
+        """L0: Workspace Identity + Memory Protocol (~80 tokens). ALWAYS loaded.
 
-        Source: identity.md file created on `locapb init`.
+        Source: identity.md + MEMORY_PROTOCOL (teaches LLM how to use memory tools).
         """
+        parts = []
         if self.identity_path.exists():
-            content = self.identity_path.read_text()
-            return content[:200]  # Hard cap: 200 chars ~50 tokens
-        return ""
+            parts.append(self.identity_path.read_text()[:200])
+        parts.append(MEMORY_PROTOCOL)
+        return "\n\n".join(parts)
 
-    def get_l1(self, categories: list[str] | None = None, limit: int = 10) -> str:
+    # F2: MemPalace §2.1 — hard cap to prevent L1 token blowout
+    MAX_L1_ITEMS = 15
+    MAX_L1_CHARS = 3200  # ~800 tokens
+
+    def get_l1(self, categories: list[str] | None = None, limit: int = 15) -> str:
         """L1: Active Decisions (~200 tokens). ALWAYS loaded.
 
+        Scoring: importance * 0.7 + recency * 0.3 (MemPalace pattern).
         Scoped by intent-derived categories when available.
+        Hard-capped at MAX_L1_ITEMS (15) and MAX_L1_CHARS (3200) per MemPalace §2.1.
         """
-        decisions = self.memory.get_active_decisions(categories=categories, limit=limit)
+        from locapb.memory.hierarchy import importance_recency_score
+
+        # Over-fetch, then rank by importance+recency
+        decisions = self.memory.get_active_decisions(categories=categories, limit=limit * 3)
         if not decisions:
             return ""
 
+        # Sort by importance * 0.7 + recency * 0.3
+        scored = sorted(
+            decisions,
+            key=lambda d: importance_recency_score(d.importance, d.timestamp),
+            reverse=True,
+        )
+        top = scored[:min(limit, self.MAX_L1_ITEMS)]
+
         lines = ["## Active Decisions"]
-        for d in decisions:
+        for d in top:
             lines.append(f"- [{d.category}] {d.decision} ({d.timestamp[:10]})")
-        return "\n".join(lines)
+
+        result = "\n".join(lines)
+        # Hard cap at MAX_L1_CHARS to stay within ~800 token budget
+        if len(result) > self.MAX_L1_CHARS:
+            result = result[:self.MAX_L1_CHARS].rsplit("\n", 1)[0]
+        return result
 
     def get_l2(
         self,
@@ -83,17 +113,26 @@ class MemoryStack:
         target_communities: list[int] | None = None,
         task_type: str | None = None,
         targets: list[str] | None = None,
+        wing: str = "workspace",
+        room: str | None = None,
     ) -> str:
         """L2: Task-Relevant Recall (~300 tokens). Loaded per-prompt based on intent.
 
         Combines: semantic search results + relevant patterns + recent history.
+        F1: Uses wing/room hierarchical filters for +34pp retrieval accuracy
+        (MemPalace §3 benchmark: 60.9% unfiltered → 94.8% with workspace+topic).
         """
         sections: list[str] = []
 
-        # Semantic search on intent keywords
+        # Semantic search on intent keywords with hierarchical filtering (F1)
         if keywords:
             query = " ".join(keywords)
             filters: dict[str, Any] = {"status": "active"}
+            # F1: Wing/room filters — +34pp recall (MemPalace §3)
+            if wing:
+                filters["wing"] = wing
+            if room:
+                filters["room"] = room
             if target_communities:
                 filters["community"] = target_communities
 
@@ -160,8 +199,13 @@ class MemoryStack:
         target_communities: list[int] | None = None,
         task_type: str | None = None,
         targets: list[str] | None = None,
+        wing: str = "workspace",
+        room: str | None = None,
     ) -> MemoryContext:
-        """Gather full memory context (L0 + L1 + L2)."""
+        """Gather full memory context (L0 + L1 + L2).
+
+        Wing/Room used for L2 hierarchical filtering (MemPalace pattern, +34pp recall).
+        """
         return MemoryContext(
             l0=self.get_l0(),
             l1=self.get_l1(categories=categories),
@@ -170,5 +214,7 @@ class MemoryStack:
                 target_communities=target_communities,
                 task_type=task_type,
                 targets=targets,
+                wing=wing,
+                room=room,
             ),
         )

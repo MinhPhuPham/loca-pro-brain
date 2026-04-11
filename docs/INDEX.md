@@ -1,17 +1,17 @@
-# loca-pro-brain (locapb) — Master Plan v2 Index
+# locapb Documentation
 
-> **One sentence:** A local-first MCP server that builds a persistent code graph + memory palace + auto-generated skill files per workspace, sizes every task (small/medium/big), and either executes immediately or builds a detailed plan locally — so the network LLM finishes correctly in ONE prompt instead of ten.
+## Architecture
 
----
+| Document | Covers |
+|----------|--------|
+| [architecture.md](architecture.md) | System overview, 5-layer design, data flow, design decisions |
+| [graph.md](graph.md) | Layer 1: Code Graph — parser, resolver, BFS, risk, communities, flows, god nodes |
+| [memory.md](memory.md) | Layer 2: Memory — 4-layer stack, Wing/Room/Hall, learning loop, temporal KG |
+| [brain.md](brain.md) | Layer 5: Brain Router — intent, sizing, assembly, workflows, post-prompt |
+| [skills.md](skills.md) | Layer 4: Skills — auto-generated docs, GRAPH_REPORT, regeneration triggers |
+| [integration.md](integration.md) | MCP tools (30), hooks (Claude/Codex/Cursor), config reference |
 
-## Documents
+## Legacy
 
-| File | Sections | Description |
-|---|---|---|
-| [01-overview.md](./01-overview.md) | §1–3 | Problem, solution, architecture overview |
-| [02-engines.md](./02-engines.md) | §4–8 | The four engines: Code Graph, Memory, Skill Generator, Brain Router |
-| [03-task-flows.md](./03-task-flows.md) | §9–13 | Task sizing, small/medium/big workflows, skill file deep-dive |
-| [04-integration-mcp.md](./04-integration-mcp.md) | §14–15 | Integration model + full MCP tool surface (30 tools) |
-| [05-system-design.md](./05-system-design.md) | §16–19 | LLM provider layer, workspace model, learning loop, data model |
-| [06-delivery.md](./06-delivery.md) | §20–24 | Token economics, tech stack, file structure, build phases + phase specs |
-| [07-validation.md](./07-validation.md) | §25–26 | Risk map, success metrics, summary |
+The files `01-overview.md` through `07-validation.md` are the original plan v2 documents.
+They are kept for historical reference but are superseded by the documents above.

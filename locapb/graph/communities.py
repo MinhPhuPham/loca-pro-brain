@@ -14,6 +14,20 @@ from locapb.graph.store import GraphStore
 
 logger = logging.getLogger(__name__)
 
+# F4: CRG §4.6 — tuned edge weights for Leiden clustering
+EDGE_WEIGHTS = {
+    "CALLS": 1.0,
+    "INHERITS": 0.8,
+    "IMPLEMENTS": 0.7,
+    "DEPENDS_ON": 0.6,
+    "IMPORTS_FROM": 0.5,
+    "TESTED_BY": 0.4,
+    "CONTAINS": 0.3,
+}
+
+# F5: CRG §4.6 + graphify — recursive split threshold
+MAX_COMMUNITY_SIZE = 50
+
 
 def detect_communities_file_based(graph: GraphStore) -> int:
     """Assign communities based on top-level directory structure.
@@ -37,6 +51,12 @@ def detect_communities_file_based(graph: GraphStore) -> int:
     community_id = 0
     for dir_name, files in sorted(dir_groups.items(), key=lambda x: -len(x[1])):
         community_id += 1
+
+        # Insert community row FIRST (before assigning community_id to nodes — FK constraint)
+        graph.conn.execute(
+            "INSERT OR REPLACE INTO communities (id, name, label, cohesion, size) VALUES (?, ?, ?, 0.0, 0)",
+            (community_id, dir_name, f"{dir_name}/ ({len(files)} files)"),
+        )
 
         # Assign community_id to all nodes in these files
         for fp in files:
@@ -81,7 +101,13 @@ def detect_communities_file_based(graph: GraphStore) -> int:
 def detect_communities(graph: GraphStore) -> int:
     """Detect communities. Tries Leiden/Louvain, falls back to file-based."""
     try:
-        return _detect_communities_leiden(graph)
+        num = _detect_communities_leiden(graph)
+        # F5: Split oversized communities recursively
+        try:
+            _split_large_communities(graph)
+        except Exception:
+            logger.debug("Could not split large communities", exc_info=True)
+        return num
     except ImportError:
         logger.debug("igraph/graspologic not available, using file-based clustering")
     return detect_communities_file_based(graph)
@@ -98,31 +124,42 @@ def _detect_communities_leiden(graph: GraphStore) -> int:
     node_names = [r["qualified_name"] for r in nodes_rows]
     name_to_idx = {name: i for i, name in enumerate(node_names)}
 
+    # F4: Use ALL edge types with CRG §4.6 weights (not just CALLS/IMPORTS)
     edges = []
+    weights = []
     edge_rows = graph.conn.execute(
-        "SELECT source_qualified, target_qualified FROM edges WHERE kind IN ('CALLS', 'IMPORTS_FROM')"
+        "SELECT source_qualified, target_qualified, kind FROM edges"
     ).fetchall()
     for r in edge_rows:
         src = name_to_idx.get(r["source_qualified"])
         tgt = name_to_idx.get(r["target_qualified"])
         if src is not None and tgt is not None:
             edges.append((src, tgt))
+            weights.append(EDGE_WEIGHTS.get(r["kind"], 0.5))
 
     if not edges:
         return detect_communities_file_based(graph)
 
     g = ig.Graph(n=len(node_names), edges=edges, directed=True)
-    membership = g.community_leiden(objective_function="modularity")
+    g.es["weight"] = weights
+    membership = g.community_leiden(objective_function="modularity", weights="weight")
 
-    # Assign communities
+    # Create community records FIRST (FK constraint)
+    num_communities = max(membership.membership) + 1 if membership.membership else 0
+    for cid in range(num_communities):
+        graph.conn.execute(
+            "INSERT OR REPLACE INTO communities (id, name, label, cohesion, size) VALUES (?, ?, ?, 0.0, 0)",
+            (cid + 1, f"cluster_{cid}", f"Leiden cluster {cid}"),
+        )
+
+    # Assign communities to nodes
     for i, comm_id in enumerate(membership.membership):
         graph.conn.execute(
             "UPDATE nodes SET community_id = ? WHERE qualified_name = ?",
             (comm_id + 1, node_names[i]),
         )
 
-    # Create community records
-    num_communities = max(membership.membership) + 1 if membership.membership else 0
+    # Update community stats
     for cid in range(num_communities):
         members = [node_names[i] for i, c in enumerate(membership.membership) if c == cid]
         graph.upsert_community(
@@ -134,3 +171,95 @@ def _detect_communities_leiden(graph: GraphStore) -> int:
 
     graph.conn.commit()
     return num_communities
+
+
+def _split_large_communities(graph: GraphStore) -> None:
+    """F5: Recursively split communities >50 nodes with a second Leiden pass.
+
+    Both CRG §4.6 and graphify agree: communities >50 nodes should be
+    split recursively to prevent one giant community from dominating.
+    """
+    import igraph as ig
+
+    large = graph.conn.execute(
+        "SELECT community_id, COUNT(*) as cnt FROM nodes "
+        "WHERE community_id IS NOT NULL GROUP BY community_id HAVING cnt > ?",
+        (MAX_COMMUNITY_SIZE,),
+    ).fetchall()
+
+    if not large:
+        return
+
+    # Find next available community ID
+    max_id_row = graph.conn.execute(
+        "SELECT COALESCE(MAX(id), 0) as max_id FROM communities"
+    ).fetchone()
+    next_id = max_id_row["max_id"] + 1
+
+    for row in large:
+        cid = row["community_id"]
+        members = graph.conn.execute(
+            "SELECT qualified_name FROM nodes WHERE community_id = ?", (cid,)
+        ).fetchall()
+        member_names = [m["qualified_name"] for m in members]
+        sub_idx = {name: i for i, name in enumerate(member_names)}
+
+        # Build subgraph edges with weights
+        sub_edges = []
+        sub_weights = []
+        for name in member_names:
+            edge_rows = graph.conn.execute(
+                "SELECT target_qualified, kind FROM edges WHERE source_qualified = ?",
+                (name,),
+            ).fetchall()
+            for e in edge_rows:
+                if e["target_qualified"] in sub_idx:
+                    sub_edges.append((sub_idx[name], sub_idx[e["target_qualified"]]))
+                    sub_weights.append(EDGE_WEIGHTS.get(e["kind"], 0.5))
+
+        if len(sub_edges) < 2:
+            continue
+
+        sg = ig.Graph(n=len(member_names), edges=sub_edges, directed=True)
+        sg.es["weight"] = sub_weights
+        sub_membership = sg.community_leiden(
+            objective_function="modularity", weights="weight"
+        )
+
+        # Only split if Leiden found >1 sub-community
+        sub_count = max(sub_membership.membership) + 1 if sub_membership.membership else 1
+        if sub_count <= 1:
+            continue
+
+        # Reassign nodes to new sub-communities
+        for i, sub_cid in enumerate(sub_membership.membership):
+            new_cid = next_id + sub_cid
+            graph.conn.execute(
+                "UPDATE nodes SET community_id = ? WHERE qualified_name = ?",
+                (new_cid, member_names[i]),
+            )
+
+        # Create new community records
+        for sc in range(sub_count):
+            sub_members = [
+                member_names[i]
+                for i, c in enumerate(sub_membership.membership)
+                if c == sc
+            ]
+            graph.upsert_community(
+                community_id=next_id + sc,
+                name=f"cluster_{cid}_{sc}",
+                label=f"Sub-cluster of {cid} ({len(sub_members)} nodes)",
+                cohesion=0.0,
+            )
+
+        # Remove the now-empty parent community
+        graph.conn.execute("DELETE FROM communities WHERE id = ?", (cid,))
+
+        next_id += sub_count
+        logger.info(
+            "Split community %d (%d nodes) into %d sub-communities",
+            cid, len(member_names), sub_count,
+        )
+
+    graph.conn.commit()

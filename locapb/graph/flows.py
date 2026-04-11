@@ -156,10 +156,21 @@ def detect_and_store_flows(graph: GraphStore) -> int:
         node = graph.get_node(ep)
         name = node.name if node else ep.split("::")[-1]
 
-        graph.conn.execute(
+        cursor = graph.conn.execute(
             "INSERT INTO flows (name, entry_point, criticality, node_chain) VALUES (?, ?, ?, ?)",
             (name, ep, criticality, json.dumps(chain)),
         )
+        flow_id = cursor.lastrowid
+
+        # Populate flow_memberships (many-to-many node↔flow)
+        for qn in chain:
+            node_obj = graph.get_node(qn)
+            if node_obj and flow_id:
+                graph.conn.execute(
+                    "INSERT OR IGNORE INTO flow_memberships (node_id, flow_id) VALUES (?, ?)",
+                    (node_obj.id, flow_id),
+                )
+
         stored += 1
 
     graph.conn.commit()

@@ -61,3 +61,41 @@ try:
     register_language(RUST_CONFIG)
 except ImportError:
     pass
+
+# F11: Phase 3 languages — v3 §15
+try:
+    from locapb.graph.languages.java_lang import JAVA_CONFIG  # noqa: E402
+    register_language(JAVA_CONFIG)
+except ImportError:
+    pass
+
+try:
+    from locapb.graph.languages.csharp_lang import CSHARP_CONFIG  # noqa: E402
+    register_language(CSHARP_CONFIG)
+except ImportError:
+    pass
+
+try:
+    from locapb.graph.languages.ruby_lang import RUBY_CONFIG  # noqa: E402
+    register_language(RUBY_CONFIG)
+except ImportError:
+    pass
+
+try:
+    from locapb.graph.languages.php_lang import PHP_CONFIG  # noqa: E402
+    register_language(PHP_CONFIG)
+except ImportError:
+    pass
+
+try:
+    from locapb.graph.languages.swift_lang import SWIFT_CONFIG  # noqa: E402
+    register_language(SWIFT_CONFIG)
+except ImportError:
+    pass
+
+try:
+    from locapb.graph.languages.kotlin_lang import KOTLIN_CONFIG  # noqa: E402
+    register_language(KOTLIN_CONFIG)
+except ImportError:
+    pass
+
