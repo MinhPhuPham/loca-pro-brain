@@ -153,8 +153,15 @@ class SkillsRegistry:
         if not source_dir.exists():
             raise FileNotFoundError(f"Skill path not found: {source_dir}")
 
+        # Validate skill_name to prevent path traversal
+        if "/" in skill_name or "\\" in skill_name or ".." in skill_name or "\x00" in skill_name:
+            raise ValueError(f"Invalid skill name: {skill_name}")
+
         # Copy skill to workspace
         target_dir = self.skills_dir / skill_name
+        # Ensure target stays inside skills_dir
+        if not target_dir.resolve().is_relative_to(self.skills_dir.resolve()):
+            raise ValueError(f"Skill path escapes skills directory: {skill_name}")
         if target_dir.exists():
             shutil.rmtree(target_dir)
         shutil.copytree(source_dir, target_dir)
@@ -242,9 +249,13 @@ class SkillsRegistry:
         skill = self._skills.get(skill_name)
         if not skill:
             return None
-        ref_path = Path(skill.path) / "references" / ref_name
+        refs_dir = Path(skill.path) / "references"
+        ref_path = refs_dir / ref_name
         if not ref_path.suffix:
             ref_path = ref_path.with_suffix(".md")
+        # Prevent path traversal via ref_name (e.g. "../../etc/passwd")
+        if not ref_path.resolve().is_relative_to(refs_dir.resolve()):
+            return None
         if ref_path.exists():
             return ref_path.read_text()
         return None

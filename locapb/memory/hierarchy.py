@@ -74,7 +74,12 @@ def infer_room_from_intent(intent) -> str:
 
 
 def classify_wing(source: str | None = None, entity_name: str | None = None) -> str:
-    """Classify the wing (namespace) for a memory item."""
+    """Classify the wing (namespace) for a memory item.
+
+    Args:
+        source: Origin of the memory item (for future per-source namespacing).
+        entity_name: If set, scopes to a person-specific wing.
+    """
     if entity_name:
         return f"person_{entity_name.lower()}"
     return "workspace"
@@ -144,15 +149,16 @@ def importance_recency_score(importance: float, timestamp_str: str) -> float:
 
 # --- Duplicate Detection ---
 
-def compute_freshness(last_updated: str | None = None) -> str:
-    """Compute freshness badge from last_updated timestamp (llm-wiki pattern).
+def compute_freshness(timestamp: str | None = None) -> str:
+    """Compute freshness badge from a timestamp (llm-wiki pattern).
 
+    Always computed dynamically against current time — never cached at insert.
     Green (≤14 days), Yellow (≤60 days), Red (>60 days), Unknown.
     """
-    if not last_updated:
+    if not timestamp:
         return "green"  # New item = fresh
     try:
-        ts = datetime.fromisoformat(last_updated.replace("Z", "+00:00"))
+        ts = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
         now = datetime.now(timezone.utc)
         days = (now - ts).days
         if days <= 14:

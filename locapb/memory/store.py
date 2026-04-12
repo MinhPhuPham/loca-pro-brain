@@ -773,7 +773,7 @@ class MemoryStore:
                     "text": r["content"][:200], "topic": r["room"],
                     "score": r["importance"],
                 })
-        except Exception:
+        except sqlite3.OperationalError:
             pass  # FTS table may not exist in older schema versions
 
         # F3: Search wiki pages (llm-wiki pattern)
@@ -792,8 +792,8 @@ class MemoryStore:
                     "text": f"{r['title']}: {r['content'][:150]}",
                     "score": 0.7,
                 })
-        except Exception:
-            pass
+        except sqlite3.OperationalError:
+            pass  # FTS table may not exist in older schema versions
 
         return results[:limit]
 

@@ -85,6 +85,7 @@ def select_skills(
         risks = _load_skill(skills_dir / "RISK-ZONES.md", max_tokens=min(100, remaining))
         if risks:
             skills.append(risks)
+            remaining -= risks.tokens
 
     return skills
 

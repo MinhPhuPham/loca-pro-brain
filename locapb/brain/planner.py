@@ -135,7 +135,7 @@ def build_plan(
 
     # Check memory for relevant patterns
     patterns = memory.get_patterns(task_type=intent.task_type, min_effectiveness=0.6, limit=3)
-    if patterns:
+    if steps and patterns:
         # Annotate first step with pattern advice
         advice = "; ".join(p.pattern for p in patterns)
         steps[0].description += f" [Tip: {advice}]"

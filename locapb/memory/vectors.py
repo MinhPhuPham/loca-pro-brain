@@ -77,8 +77,12 @@ class FTS5Vectors:
 
     def search(self, query: str, filters: dict[str, Any] | None = None, top_k: int = 5) -> list[SearchResult]:
         import json
+        import logging
 
-        fts_query = " OR ".join(f'"{term}"' for term in query.split() if len(term) > 1)
+        _logger = logging.getLogger(__name__)
+
+        # Allow single-char terms for languages like "C", "Go", "R"
+        fts_query = " OR ".join(f'"{term}"' for term in query.split() if len(term) >= 1)
         if not fts_query:
             return []
 
@@ -95,20 +99,24 @@ class FTS5Vectors:
 
         results = []
         for r in rows:
-            meta = json.loads(r["metadata"]) if r["metadata"] else {}
+            try:
+                meta = json.loads(r["metadata"]) if r["metadata"] else {}
+            except (json.JSONDecodeError, TypeError):
+                _logger.warning("Corrupt metadata for document %s, skipping", r["id"])
+                continue
 
-            # Apply filters
+            # Apply filters — missing keys are treated as non-matching
             if filters:
                 skip = False
                 for key, val in filters.items():
-                    if key in meta:
-                        if isinstance(val, list):
-                            if meta[key] not in val:
-                                skip = True
-                                break
-                        elif meta[key] != val:
+                    meta_val = meta.get(key)
+                    if isinstance(val, list):
+                        if meta_val not in val:
                             skip = True
                             break
+                    elif meta_val != val:
+                        skip = True
+                        break
                 if skip:
                     continue
 

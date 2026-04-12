@@ -5,6 +5,8 @@ from __future__ import annotations
 
 def estimate_tokens(text: str) -> int:
     """Estimate token count using char/4 heuristic. Fast, no dependencies."""
+    if not text:
+        return 0
     return max(1, len(text) // 4)
 
 

@@ -82,7 +82,7 @@ def post_prompt_learning(
     )
 
     for d in extraction.decisions:
-        wing = classify_wing()
+        wing = classify_wing(source="post_prompt")
         room = infer_room(d.decision)
         hall = classify_hall("decision")
 

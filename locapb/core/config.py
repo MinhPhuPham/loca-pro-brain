@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,20 @@ if sys.version_info >= (3, 11):
     import tomllib
 else:
     import tomli as tomllib
+
+logger = logging.getLogger(__name__)
+
+# Keys expected at the top level and their types — used for basic validation
+_EXPECTED_KEYS: dict[str, type] = {
+    "languages": list,
+    "max_file_size_kb": int,
+    "ignore_patterns": list,
+    "graph": dict,
+    "memory": dict,
+    "skills": dict,
+    "providers": dict,
+    "server": dict,
+}
 
 
 DEFAULT_GLOBAL_DIR = Path.home() / ".locapb"
@@ -129,6 +144,26 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return result
 
 
+def _validate_config(data: dict[str, Any], source: str) -> dict[str, Any]:
+    """Validate config data against expected schema. Warns on unknown/mistyped keys."""
+    for key, val in data.items():
+        if key in _EXPECTED_KEYS:
+            expected_type = _EXPECTED_KEYS[key]
+            if not isinstance(val, expected_type):
+                logger.warning(
+                    "Config %s: key '%s' expected %s, got %s — using default",
+                    source, key, expected_type.__name__, type(val).__name__,
+                )
+                del data[key]
+    # Validate risk weights sum to ~1.0 if present
+    risk_weights = data.get("graph", {}).get("risk_weights")
+    if risk_weights and isinstance(risk_weights, dict):
+        total = sum(risk_weights.values())
+        if abs(total - 1.0) > 0.05:
+            logger.warning("Config %s: risk_weights sum to %.2f (expected ~1.0)", source, total)
+    return data
+
+
 def load_config(global_dir: Path | None = None, workspace_path: Path | None = None) -> Config:
     """Load config from global + workspace TOML files, merged over defaults."""
     gdir = global_dir or DEFAULT_GLOBAL_DIR
@@ -137,9 +172,13 @@ def load_config(global_dir: Path | None = None, workspace_path: Path | None = No
     # Load global config
     global_config_path = gdir / "config.toml"
     if global_config_path.exists():
-        with open(global_config_path, "rb") as f:
-            global_data = tomllib.load(f)
-        data = _deep_merge(data, global_data)
+        try:
+            with open(global_config_path, "rb") as f:
+                global_data = tomllib.load(f)
+            global_data = _validate_config(global_data, str(global_config_path))
+            data = _deep_merge(data, global_data)
+        except Exception as e:
+            logger.warning("Failed to load global config %s: %s — using defaults", global_config_path, e)
 
     # Load workspace config
     ws_dir: Path | None = None
@@ -149,8 +188,12 @@ def load_config(global_dir: Path | None = None, workspace_path: Path | None = No
         ws_dir = get_workspace_dir(gdir, workspace_path)
         ws_config_path = ws_dir / "config.toml"
         if ws_config_path.exists():
-            with open(ws_config_path, "rb") as f:
-                ws_data = tomllib.load(f)
-            data = _deep_merge(data, ws_data)
+            try:
+                with open(ws_config_path, "rb") as f:
+                    ws_data = tomllib.load(f)
+                ws_data = _validate_config(ws_data, str(ws_config_path))
+                data = _deep_merge(data, ws_data)
+            except Exception as e:
+                logger.warning("Failed to load workspace config %s: %s — using defaults", ws_config_path, e)
 
     return Config(global_dir=gdir, workspace_dir=ws_dir, data=data)

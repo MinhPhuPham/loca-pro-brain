@@ -399,8 +399,7 @@ class LocapbServer:
         row = self.graph.conn.execute("SELECT * FROM flows WHERE id = ?", (args["flow_id"],)).fetchone()
         if not row:
             return {"error": "Flow not found"}
-        import json as _json
-        return {"id": row["id"], "name": row["name"], "entry_point": row["entry_point"], "criticality": row["criticality"], "nodes": _json.loads(row["node_chain"])}
+        return {"id": row["id"], "name": row["name"], "entry_point": row["entry_point"], "criticality": row["criticality"], "nodes": json.loads(row["node_chain"])}
 
     async def _handle_graph_community(self, args: dict) -> dict:
         community = self.graph.get_community(args["community_id"])
@@ -559,11 +558,11 @@ class LocapbServer:
         return {"update": "complete", **stats}
 
     async def _handle_snapshot(self, args: dict) -> dict:
-        import json as _json
         data = {"graph_stats": self.graph.get_stats(), "memory_stats": self.memory.get_stats()}
+        data_json = json.dumps(data)
         self.memory.conn.execute(
             "INSERT INTO context_snapshots (label, data_json, tokens) VALUES (?, ?, ?)",
-            (args.get("label", "auto"), _json.dumps(data), estimate_tokens(_json.dumps(data))),
+            (args.get("label", "auto"), data_json, estimate_tokens(data_json)),
         )
         self.memory.conn.commit()
         return {"snapshot": "saved", "label": args.get("label", "auto")}

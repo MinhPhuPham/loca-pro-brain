@@ -98,7 +98,9 @@ def _parse_worker(file_path_str: str, repo_root_str: str) -> ParseResult | None:
     """Worker function for parallel parsing (must be top-level for pickle)."""
     try:
         return parse_file(Path(file_path_str), Path(repo_root_str))
-    except Exception:
+    except Exception as e:
+        # Log in worker process — don't silently swallow parse errors
+        logging.getLogger(__name__).warning("Parse worker failed for %s: %s", file_path_str, e)
         return None
 
 
@@ -202,10 +204,13 @@ def incremental_update(
     graph: GraphStore,
     config: Config,
     since: str = "HEAD~1",
+    recompute_risk: bool = True,
 ) -> dict:
     """Incremental update: only re-parse files changed since the given commit.
 
-    Returns stats dict: {changed_files, parsed, deleted, errors}
+    Also recomputes risk scores to prevent data staleness (unless disabled).
+
+    Returns stats dict: {changed_files, parsed, deleted, errors, risk_updated}
     """
     # Get changed files from git
     try:
@@ -273,11 +278,19 @@ def incremental_update(
 
     graph.commit()
 
+    # Recompute risk scores to prevent staleness after graph changes
+    risk_updated = 0
+    if recompute_risk and (parsed > 0 or deleted > 0):
+        from locapb.graph.risk import update_risk_scores
+        risk_updated = update_risk_scores(graph, config.get("graph.risk_weights"))
+        logger.info("Recomputed risk scores for %d nodes", risk_updated)
+
     return {
         "changed_files": len(changed_files),
         "parsed": parsed,
         "deleted": deleted,
         "errors": errors,
+        "risk_updated": risk_updated,
     }
 
 
@@ -355,7 +368,10 @@ def watch(
 
                 if parsed > 0:
                     graph.commit()
-                    logger.info("Auto-updated %d files", parsed)
+                    # Recompute risk scores after watch updates
+                    from locapb.graph.risk import update_risk_scores
+                    update_risk_scores(graph)
+                    logger.info("Auto-updated %d files (risk recomputed)", parsed)
                     if callback:
                         callback(parsed, files_to_update)
 

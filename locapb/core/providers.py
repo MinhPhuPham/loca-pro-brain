@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+# TTL for provider availability cache (seconds). Prevents sticky failure where
+# a provider marked unavailable is never retried even after it comes back up.
+AVAILABILITY_CACHE_TTL = 60.0
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_OLLAMA_MODEL = "llama3.2:3b"
@@ -51,10 +56,12 @@ class LLMProvider:
         self.openrouter_model = openrouter_model
         self.timeout = timeout
         self._ollama_available: bool | None = None
+        self._ollama_checked_at: float = 0.0
         # F12
         self.lmstudio_url = lmstudio_url.rstrip("/") if lmstudio_url else None
         self.lmstudio_model = lmstudio_model
         self._lmstudio_available: bool | None = None
+        self._lmstudio_checked_at: float = 0.0
         self.direct_api_url = direct_api_url.rstrip("/") if direct_api_url else None
         self.direct_api_key = direct_api_key
         self.direct_api_model = direct_api_model
@@ -121,6 +128,7 @@ class LLMProvider:
                 prompt, system, max_tokens, temperature,
                 base_url=self.lmstudio_url, model=self.lmstudio_model,
                 provider_name="lmstudio", api_key=None,
+                available_cache="_lmstudio_available",
             )
             if result:
                 return result
@@ -142,10 +150,14 @@ class LLMProvider:
 
         return None
 
+    def _is_cache_expired(self, checked_at: float) -> bool:
+        """Check if a provider availability cache entry has expired."""
+        return (time.monotonic() - checked_at) > AVAILABILITY_CACHE_TTL
+
     async def _try_ollama(
         self, prompt: str, system: str | None, max_tokens: int, temperature: float
     ) -> LLMResponse | None:
-        if self._ollama_available is False:
+        if self._ollama_available is False and not self._is_cache_expired(self._ollama_checked_at):
             return None
 
         try:
@@ -170,6 +182,7 @@ class LLMProvider:
                 resp.raise_for_status()
                 data = resp.json()
                 self._ollama_available = True
+                self._ollama_checked_at = time.monotonic()
 
                 return LLMResponse(
                     text=data.get("message", {}).get("content", ""),
@@ -180,12 +193,13 @@ class LLMProvider:
         except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError) as e:
             logger.debug("Ollama unavailable: %s", e)
             self._ollama_available = False
+            self._ollama_checked_at = time.monotonic()
             return None
 
     def _try_ollama_sync(
         self, prompt: str, system: str | None, max_tokens: int, temperature: float
     ) -> LLMResponse | None:
-        if self._ollama_available is False:
+        if self._ollama_available is False and not self._is_cache_expired(self._ollama_checked_at):
             return None
 
         try:
@@ -210,6 +224,7 @@ class LLMProvider:
                 resp.raise_for_status()
                 data = resp.json()
                 self._ollama_available = True
+                self._ollama_checked_at = time.monotonic()
 
                 return LLMResponse(
                     text=data.get("message", {}).get("content", ""),
@@ -220,6 +235,7 @@ class LLMProvider:
         except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError) as e:
             logger.debug("Ollama unavailable: %s", e)
             self._ollama_available = False
+            self._ollama_checked_at = time.monotonic()
             return None
 
     async def _try_openrouter(
@@ -335,8 +351,13 @@ class LLMProvider:
         api_key: str | None = None, available_cache: str | None = None,
     ) -> LLMResponse | None:
         """F12: Try any OpenAI-compatible API (LM Studio, Direct, etc.)."""
-        if available_cache and getattr(self, available_cache, None) is False:
-            return None
+        # Check availability cache with TTL
+        if available_cache:
+            cached_val = getattr(self, available_cache, None)
+            checked_at = getattr(self, f"{available_cache.rstrip('_available')}_checked_at",
+                                 getattr(self, f"_{provider_name}_checked_at", 0.0))
+            if cached_val is False and not self._is_cache_expired(checked_at):
+                return None
 
         try:
             headers = {"Content-Type": "application/json"}
@@ -364,6 +385,7 @@ class LLMProvider:
 
                 if available_cache:
                     setattr(self, available_cache, True)
+                    setattr(self, f"_{provider_name}_checked_at", time.monotonic())
 
                 choice = data.get("choices", [{}])[0]
                 return LLMResponse(
@@ -376,14 +398,22 @@ class LLMProvider:
             logger.debug("%s unavailable: %s", provider_name, e)
             if available_cache:
                 setattr(self, available_cache, False)
+                setattr(self, f"_{provider_name}_checked_at", time.monotonic())
             return None
 
     def _try_openai_compatible_sync(
         self, prompt: str, system: str | None, max_tokens: int, temperature: float,
         *, base_url: str, model: str, provider_name: str,
-        api_key: str | None = None,
+        api_key: str | None = None, available_cache: str | None = None,
     ) -> LLMResponse | None:
         """F12: Synchronous version of _try_openai_compatible."""
+        # Check availability cache with TTL
+        if available_cache:
+            cached_val = getattr(self, available_cache, None)
+            checked_at = getattr(self, f"_{provider_name}_checked_at", 0.0)
+            if cached_val is False and not self._is_cache_expired(checked_at):
+                return None
+
         try:
             headers = {"Content-Type": "application/json"}
             if api_key:
@@ -408,6 +438,10 @@ class LLMProvider:
                 resp.raise_for_status()
                 data = resp.json()
 
+                if available_cache:
+                    setattr(self, available_cache, True)
+                    setattr(self, f"_{provider_name}_checked_at", time.monotonic())
+
                 choice = data.get("choices", [{}])[0]
                 return LLMResponse(
                     text=choice.get("message", {}).get("content", ""),
@@ -417,6 +451,9 @@ class LLMProvider:
                 )
         except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError) as e:
             logger.debug("%s unavailable: %s", provider_name, e)
+            if available_cache:
+                setattr(self, available_cache, False)
+                setattr(self, f"_{provider_name}_checked_at", time.monotonic())
             return None
 
 

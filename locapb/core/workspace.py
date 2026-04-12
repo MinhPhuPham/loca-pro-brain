@@ -36,7 +36,13 @@ def get_workspace_dir(global_dir: Path, repo_path: Path) -> Path:
 
 
 def get_workspace_name(repo_path: Path) -> str:
-    """Get a human-readable workspace name from the repo path."""
+    """Get a human-readable workspace name from the repo path.
+
+    Includes parent directory to reduce collisions (e.g. two repos both named "api").
+    """
+    parts = repo_path.resolve().parts
+    if len(parts) >= 2:
+        return f"{parts[-2]}/{parts[-1]}"
     return repo_path.name
 
 

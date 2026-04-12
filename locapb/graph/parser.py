@@ -343,7 +343,6 @@ def _extract_python_function(
             modifiers.append(_node_text(child))
 
     # Check for async
-    prev = node.prev_named_sibling
     if any(_node_text(c) == "async" for c in node.children if c.type == "async"):
         modifiers.append("async")
 

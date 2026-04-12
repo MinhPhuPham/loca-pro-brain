@@ -68,8 +68,8 @@ class SkillGenerator:
 
         # Track metadata
         for filename in generated:
-            path = filename if "/" in filename else filename
-            content = (self.skills_dir / path).read_text() if (self.skills_dir / path).exists() else ""
+            filepath = self.skills_dir / filename
+            content = filepath.read_text() if filepath.exists() else ""
             self.memory.upsert_skill_meta(
                 file_path=path,
                 trigger=trigger,

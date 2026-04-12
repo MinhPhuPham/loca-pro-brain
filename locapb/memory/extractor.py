@@ -126,6 +126,7 @@ def _classify_category(sentence: str) -> str:
 def extract_decisions(user_input: str, tool_outputs: list[dict] | None = None) -> list[ExtractedDecision]:
     """Extract decisions from prompt text and tool outputs. Rule-based, no LLM."""
     results: list[ExtractedDecision] = []
+    seen: set[str] = set()
 
     # Combine all text sources
     texts = [user_input]
@@ -143,12 +144,13 @@ def extract_decisions(user_input: str, tool_outputs: list[dict] | None = None) -
             if len(sentence) < 10:
                 continue
 
+            # Skip duplicates (O(1) set lookup instead of O(n) linear scan)
+            if sentence in seen:
+                continue
+            seen.add(sentence)
+
             topic = _extract_topic(sentence)
             category = _classify_category(sentence)
-
-            # Skip duplicates
-            if any(r.decision == sentence for r in results):
-                continue
 
             if base_confidence >= 0.7:
                 results.append(ExtractedDecision(

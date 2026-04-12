@@ -15,11 +15,11 @@ import re
 from locapb.graph.store import GraphStore
 
 SECURITY_PATTERNS = [
-    r"auth", r"login", r"password", r"secret", r"token", r"key",
-    r"credential", r"session", r"permission", r"encrypt", r"decrypt",
-    r"payment", r"charge", r"refund", r"billing", r"stripe",
-    r"sql", r"query", r"inject", r"sanitize", r"escape",
-    r"admin", r"sudo", r"root", r"privilege",
+    r"\bauth\b", r"\blogin\b", r"\bpassword\b", r"\bsecret\b", r"\btoken\b",
+    r"\bcredential\b", r"\bsession\b", r"\bpermission\b", r"\bencrypt\b", r"\bdecrypt\b",
+    r"\bpayment\b", r"\bcharge\b", r"\brefund\b", r"\bbilling\b", r"\bstripe\b",
+    r"\bsql\b", r"\binject\b", r"\bsanitize\b", r"\bescape\b",
+    r"\badmin\b", r"\bsudo\b", r"\broot\b", r"\bprivilege\b",
 ]
 
 

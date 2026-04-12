@@ -3,3 +3,22 @@ LOCA-PRO-BRAIN-PLAN-v2.md
 
 __pycache__
 graphify
+
+# OS files
+.DS_Store
+*.swp
+*.swo
+
+# Python
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+*.iml
