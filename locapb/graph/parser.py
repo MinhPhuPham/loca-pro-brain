@@ -149,66 +149,52 @@ def _extract_nodes_recursive(
     result: ParseResult,
     depth: int = 0,
 ) -> None:
-    """Recursively walk the AST to extract functions, classes, and their relationships."""
+    """Recursively walk the AST to extract functions, classes, and their relationships.
+
+    Uses config.function_types/class_types/import_types/wrapper_types to dispatch.
+    Language-specific handlers (Python, TypeScript) are used when available,
+    falling back to generic handlers for other languages.
+    """
 
     for child in node.children:
-        # --- Python ---
-        if config.name == "python":
-            if child.type == "function_definition":
+        # 1. Function definitions
+        if child.type in config.function_types:
+            if config.name == "python":
                 _extract_python_function(child, parent_qname, file_path, is_test_file, config, result, depth)
-            elif child.type == "class_definition":
-                _extract_python_class(child, parent_qname, file_path, is_test_file, config, result, depth)
-            elif child.type in ("import_statement", "import_from_statement"):
-                _extract_python_import(child, parent_qname, file_path, result)
-            elif child.type == "expression_statement":
-                # Look for calls at module level
-                _extract_calls(child, parent_qname, file_path, config, result)
-            else:
-                _extract_nodes_recursive(child, parent_qname, file_path, is_test_file, config, result, depth)
-
-        # --- TypeScript / JavaScript ---
-        elif config.name in ("typescript", "javascript"):
-            if child.type in ("function_declaration", "method_definition"):
+            elif config.name in ("typescript", "javascript"):
                 _extract_ts_function(child, parent_qname, file_path, is_test_file, config, result, depth)
-            elif child.type == "class_declaration":
+            else:
+                _extract_generic_function(child, parent_qname, file_path, is_test_file, config, result, depth)
+
+        # 2. Class/struct/protocol/interface definitions
+        elif child.type in config.class_types:
+            if config.name == "python":
+                _extract_python_class(child, parent_qname, file_path, is_test_file, config, result, depth)
+            elif config.name in ("typescript", "javascript"):
                 _extract_ts_class(child, parent_qname, file_path, is_test_file, config, result, depth)
-            elif child.type == "import_statement":
+            else:
+                _extract_generic_class(child, parent_qname, file_path, config, result, depth)
+
+        # 3. Import statements
+        elif child.type in config.import_types:
+            if config.name == "python":
+                _extract_python_import(child, parent_qname, file_path, result)
+            elif config.name in ("typescript", "javascript"):
                 _extract_ts_import(child, parent_qname, file_path, result)
-            elif child.type in ("lexical_declaration", "variable_declaration"):
-                # Arrow functions assigned to variables
-                _extract_ts_variable_functions(child, parent_qname, file_path, is_test_file, config, result, depth)
-            elif child.type == "export_statement":
-                _extract_nodes_recursive(child, parent_qname, file_path, is_test_file, config, result, depth)
-            elif child.type == "expression_statement":
-                _extract_calls(child, parent_qname, file_path, config, result)
             else:
-                _extract_nodes_recursive(child, parent_qname, file_path, is_test_file, config, result, depth)
-        # --- Go ---
-        elif config.name == "go":
-            if child.type == "function_declaration":
-                _extract_generic_function(child, parent_qname, file_path, is_test_file, config, result, depth)
-            elif child.type == "method_declaration":
-                _extract_generic_function(child, parent_qname, file_path, is_test_file, config, result, depth)
-            elif child.type == "type_declaration":
-                _extract_generic_class(child, parent_qname, file_path, config, result, depth)
-            elif child.type == "import_declaration":
                 _extract_generic_import(child, parent_qname, file_path, result)
-            else:
-                _extract_nodes_recursive(child, parent_qname, file_path, is_test_file, config, result, depth)
 
-        # --- Rust ---
-        elif config.name == "rust":
-            if child.type == "function_item":
-                _extract_generic_function(child, parent_qname, file_path, is_test_file, config, result, depth)
-            elif child.type in ("struct_item", "enum_item", "trait_item", "impl_item"):
-                _extract_generic_class(child, parent_qname, file_path, config, result, depth)
-            elif child.type == "use_declaration":
-                _extract_generic_import(child, parent_qname, file_path, result)
-            else:
-                _extract_nodes_recursive(child, parent_qname, file_path, is_test_file, config, result, depth)
-
-        else:
+        # 4. Wrapper nodes (decorated_definition, export_statement) — unwrap and recurse
+        elif child.type in config.wrapper_types:
             _extract_nodes_recursive(child, parent_qname, file_path, is_test_file, config, result, depth)
+
+        # 5. TypeScript-specific: arrow functions in variable declarations
+        elif config.name in ("typescript", "javascript") and child.type in ("lexical_declaration", "variable_declaration"):
+            _extract_ts_variable_functions(child, parent_qname, file_path, is_test_file, config, result, depth)
+
+        # 6. Everything else: extract calls (handles expression, return, assignment, if, for...)
+        else:
+            _extract_calls(child, parent_qname, file_path, config, result)
 
 
 def _extract_generic_function(
@@ -247,10 +233,9 @@ def _extract_generic_function(
     if is_test:
         _detect_test_target(node, qname, file_path, result)
 
-    _extract_calls(node, qname, file_path, config, result)
-
     body = node.child_by_field_name("body")
     if body:
+        _extract_calls(body, qname, file_path, config, result)
         _extract_nodes_recursive(body, qname, file_path, is_test_file, config, result, depth + 1)
 
 
@@ -386,10 +371,8 @@ def _extract_python_function(
     if is_test:
         _detect_test_target(node, qname, file_path, result)
 
-    # Extract calls within this function
-    _extract_calls(node, qname, file_path, config, result)
-
-    # Recurse for nested functions
+    # Recurse into function body — _extract_nodes_recursive handles call extraction
+    # via expression_statement → _extract_calls. No separate _extract_calls needed.
     body = node.child_by_field_name("body")
     if body:
         _extract_nodes_recursive(body, qname, file_path, is_test_file, config, result, depth + 1)
@@ -534,10 +517,9 @@ def _extract_ts_function(
     if is_test:
         _detect_test_target(node, qname, file_path, result)
 
-    _extract_calls(node, qname, file_path, config, result)
-
     body = node.child_by_field_name("body")
     if body:
+        _extract_calls(body, qname, file_path, config, result)
         _extract_nodes_recursive(body, qname, file_path, is_test_file, config, result, depth + 1)
 
 

@@ -79,15 +79,19 @@ def build(path: str, force: bool) -> None:
     click.echo(f"  Total nodes:   {stats['total_nodes']}")
     click.echo(f"  Total edges:   {stats['total_edges']}")
 
-    # Cross-file call resolution
+    # Cross-file call resolution (multi-pass: each pass unlocks more matches)
     click.echo()
     click.echo("Resolving cross-file calls...")
     from locapb.graph.resolver import resolve_calls
-    resolve_stats = resolve_calls(graph)
-    click.echo(f"  Resolved: {resolve_stats['resolved']} | "
-              f"Inferred: {resolve_stats['inferred']} | "
-              f"Ambiguous: {resolve_stats['ambiguous']} | "
-              f"Unresolvable: {resolve_stats['unresolvable']}")
+    total_resolved = 0
+    total_inferred = 0
+    for pass_num in range(3):
+        resolve_stats = resolve_calls(graph)
+        total_resolved += resolve_stats["resolved"]
+        total_inferred += resolve_stats["inferred"]
+        if resolve_stats["resolved"] + resolve_stats["inferred"] == 0:
+            break  # No more progress
+    click.echo(f"  Resolved: {total_resolved} | Inferred: {total_inferred}")
 
     # Community detection
     click.echo("Detecting communities...")
@@ -129,12 +133,43 @@ def build(path: str, force: bool) -> None:
     skill_stats["generated"].append("GRAPH_REPORT.md")
     skill_stats["count"] += 1
 
-    click.echo(f"  Generated: {skill_stats['count']} skill files")
+    # Interactive HTML graph (graphify pattern)
+    from locapb.graph.export_html import export_graph_html
+    html_path = workspace.workspace_dir / "graph.html"
+    export_graph_html(graph, html_path, title=workspace.name)
+    skill_stats["generated"].append("graph.html")
+    skill_stats["count"] += 1
+
+    click.echo(f"  Generated: {skill_stats['count']} files")
     for fname in skill_stats["generated"]:
         click.echo(f"    - {fname}")
+    click.echo(f"  Graph HTML: {html_path}")
 
     memory.close()
     graph.close()
+
+
+@main.command(name="graph")
+@click.option("--path", type=click.Path(exists=True), default=".", help="Project root path")
+@click.option("--open", "open_browser", is_flag=True, help="Open in browser after generating")
+def graph_html(path: str, open_browser: bool) -> None:
+    """Generate and open interactive HTML graph visualization."""
+    from locapb.graph.export_html import export_graph_html
+    from locapb.graph.store import GraphStore
+
+    workspace = _get_workspace(path)
+    graph = GraphStore(workspace.graph_db_path)
+
+    html_path = workspace.workspace_dir / "graph.html"
+    export_graph_html(graph, html_path, title=workspace.name)
+    click.echo(f"Graph HTML: {html_path}")
+
+    graph.close()
+
+    if open_browser:
+        import webbrowser
+        webbrowser.open(f"file://{html_path}")
+        click.echo("Opened in browser.")
 
 
 @main.command()
@@ -614,6 +649,161 @@ def suggest(path: str, top: int, use_llm: bool) -> None:
         click.echo()
 
     graph.close()
+
+
+@skills.command(name="install")
+@click.argument("source")
+@click.option("--language", "-l", default=None, help="Language/framework: swiftui, kotlin, python...")
+@click.option("--tags", "-t", default=None, help="Comma-separated tags")
+@click.option("--path", type=click.Path(exists=True), default=".", help="Project root")
+def skills_install(source: str, language: str | None, tags: str | None, path: str) -> None:
+    """Install a skill from GitHub repo or local path.
+
+    Examples:
+        locapb skills install AvdLee/SwiftUI-Agent-Skill/swiftui-expert-skill -l swiftui
+        locapb skills install alirezarezvani/claude-skills/engineering-team/code-reviewer
+        locapb skills install /local/path/to/my-skill -l python
+    """
+    from locapb.skills_control.registry import SkillsRegistry
+
+    workspace = _get_workspace(path)
+    registry = SkillsRegistry(workspace.workspace_dir)
+    tag_list = [t.strip() for t in tags.split(",")] if tags else []
+
+    try:
+        if source.startswith("/") or source.startswith("."):
+            # Local path
+            skill = registry.install_from_local(
+                Path(source), language=language, tags=tag_list,
+            )
+        else:
+            # GitHub repo
+            skill = registry.install_from_github(
+                source, language=language, tags=tag_list,
+            )
+
+        click.echo(f"Installed: {skill.name}")
+        click.echo(f"  Source:     {skill.source}")
+        click.echo(f"  Language:   {skill.language or 'general'}")
+        click.echo(f"  Path:       {skill.path}")
+        if skill.description:
+            click.echo(f"  Desc:       {skill.description[:120]}")
+        if skill.has_references:
+            click.echo(f"  References: {skill.reference_count} files")
+    except Exception as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+
+
+@skills.command(name="remove")
+@click.argument("name")
+@click.option("--path", type=click.Path(exists=True), default=".", help="Project root")
+def skills_remove(name: str, path: str) -> None:
+    """Remove an installed skill."""
+    from locapb.skills_control.registry import SkillsRegistry
+
+    workspace = _get_workspace(path)
+    registry = SkillsRegistry(workspace.workspace_dir)
+
+    if registry.uninstall(name):
+        click.echo(f"Removed: {name}")
+    else:
+        click.echo(f"Not found: {name}", err=True)
+
+
+@skills.command(name="list")
+@click.option("--language", "-l", default=None, help="Filter by language")
+@click.option("--path", type=click.Path(exists=True), default=".", help="Project root")
+def skills_list(language: str | None, path: str) -> None:
+    """List installed skills."""
+    from locapb.skills_control.registry import SkillsRegistry
+
+    workspace = _get_workspace(path)
+    registry = SkillsRegistry(workspace.workspace_dir)
+    skills_found = registry.list_skills(language=language)
+
+    if not skills_found:
+        click.echo("No skills installed. Use `locapb skills install` to add one.")
+        return
+
+    click.echo(f"Installed skills ({len(skills_found)}):")
+    click.echo()
+    for s in skills_found:
+        lang_tag = f" [{s.language}]" if s.language else ""
+        refs = f" ({s.reference_count} refs)" if s.has_references else ""
+        click.echo(f"  {s.name}{lang_tag}{refs}")
+        if s.description:
+            click.echo(f"    {s.description[:100]}")
+        click.echo(f"    Source: {s.source}")
+        click.echo()
+
+
+@skills.command(name="read")
+@click.argument("name")
+@click.option("--ref", default=None, help="Read a specific reference file instead of SKILL.md")
+@click.option("--path", type=click.Path(exists=True), default=".", help="Project root")
+def skills_read(name: str, ref: str | None, path: str) -> None:
+    """Read a skill's content (SKILL.md or a reference file)."""
+    from locapb.skills_control.registry import SkillsRegistry
+
+    workspace = _get_workspace(path)
+    registry = SkillsRegistry(workspace.workspace_dir)
+
+    if ref:
+        content = registry.get_reference(name, ref)
+        if content:
+            click.echo(content)
+        else:
+            click.echo(f"Reference not found: {name}/references/{ref}", err=True)
+            available = registry.list_references(name)
+            if available:
+                click.echo(f"Available: {', '.join(available)}")
+    else:
+        content = registry.get_skill_content(name)
+        if content:
+            click.echo(content)
+        else:
+            click.echo(f"Skill not found: {name}", err=True)
+
+
+@skills.command(name="refs")
+@click.argument("name")
+@click.option("--path", type=click.Path(exists=True), default=".", help="Project root")
+def skills_refs(name: str, path: str) -> None:
+    """List reference files for an installed skill."""
+    from locapb.skills_control.registry import SkillsRegistry
+
+    workspace = _get_workspace(path)
+    registry = SkillsRegistry(workspace.workspace_dir)
+    refs = registry.list_references(name)
+
+    if refs:
+        click.echo(f"References for {name} ({len(refs)}):")
+        for r in refs:
+            click.echo(f"  {r}")
+    else:
+        click.echo(f"No references found for: {name}")
+
+
+@skills.command(name="update")
+@click.argument("name", required=False)
+@click.option("--path", type=click.Path(exists=True), default=".", help="Project root")
+def skills_update(name: str | None, path: str) -> None:
+    """Update a skill (or all skills) from their sources."""
+    from locapb.skills_control.registry import SkillsRegistry
+
+    workspace = _get_workspace(path)
+    registry = SkillsRegistry(workspace.workspace_dir)
+
+    if name:
+        skill = registry.update_skill(name)
+        if skill:
+            click.echo(f"Updated: {skill.name}")
+        else:
+            click.echo(f"Not found: {name}", err=True)
+    else:
+        updated = registry.update_all()
+        click.echo(f"Updated {len(updated)} skills: {', '.join(updated) if updated else 'none'}")
 
 
 def _get_workspace(path: str) -> Workspace:

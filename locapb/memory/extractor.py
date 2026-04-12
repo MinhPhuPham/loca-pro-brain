@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 DECISION_SIGNALS: list[tuple[str, float]] = [
     (r"\b(?:decided?|choosing?|chose|opted?|selected?|agreed?)\b.*?\b(?:to|for|on|that)\b", 0.9),
-    (r"\b(?:always|never|must|shall)\b.*?\b(?:use|follow|avoid|keep)\b", 0.85),
+    (r"\b(?:always|never|must|shall)\b.*?\b(?:use|follow|avoid|keep|be|have)\b", 0.85),
     (r"\b(?:convention|rule|pattern|standard)\b.*?\b(?:is|should be|will be)\b", 0.8),
     (r"\bfrom now on\b", 0.9),
     (r"\bgoing forward\b", 0.85),
@@ -22,6 +22,10 @@ DECISION_SIGNALS: list[tuple[str, float]] = [
     (r"\bwe(?:'re| are)\s+(?:using|going with|switching to)\b", 0.8),
     (r"\bprefer\s+\w+\s+over\b", 0.8),
     (r"\bdon'?t\s+(?:use|do|add|import)\b", 0.75),
+    # Broader patterns for implicit decisions
+    (r"\b\w+\s+(?:are|is)\s+always\b", 0.75),
+    (r"\b(?:uses?|runs?|deploys?)\s+\w+\s+(?:for|via|through)\b", 0.7),
+    (r"\b\w+\s+owns?\s+(?:the\s+)?\w+", 0.7),
 ]
 
 CATEGORY_KEYWORDS: dict[str, list[str]] = {
@@ -210,11 +214,11 @@ def extract_entities(user_input: str, tool_outputs: list[dict] | None = None) ->
 
 FACT_PATTERNS: list[tuple[str, str]] = [
     # "X uses Y" → (X, uses, Y)
-    (r"(\w[\w\s.-]+?)\s+(uses|runs|deploys to|connects to|depends on|calls|imports)\s+(\w[\w\s.-]+)", "relation"),
+    (r"(\b[A-Z]\w+)\s+(?:now\s+)?(uses|runs|deploys to|connects to|depends on|calls|imports)\s+(?:the\s+)?(\w[\w\s.-]+)", "relation"),
     # "X is Y" → (X, is, Y)
-    (r"(\w[\w\s.-]+?)\s+(is|are)\s+(?:a |the |an )?(\w[\w\s.-]+)", "identity"),
+    (r"(\b[A-Z]\w+)\s+(is|are)\s+(?:a |the |an )?(\w[\w\s.-]+)", "identity"),
     # "X owns Y" → (X, owns, Y)
-    (r"(\w[\w\s.-]+?)\s+(owns|manages|maintains|responsible for)\s+(\w[\w\s.-]+)", "ownership"),
+    (r"(\b[A-Z]\w+)\s+(?:now\s+)?(owns|manages|maintains|responsible for)\s+(?:the\s+)?(\w[\w\s.-]+)", "ownership"),
 ]
 
 

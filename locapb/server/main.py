@@ -171,6 +171,15 @@ class LocapbServer:
                 Tool(name="locapb_skill_list", description="List available skill files.", inputSchema={"type": "object", "properties": {}}),
                 Tool(name="locapb_skill_search", description="Search across skill files.", inputSchema={
                     "type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}),
+                # --- SKILLS CONTROL (4) ---
+                Tool(name="locapb_uskill_list", description="List installed user skills (SwiftUI, Kotlin, Python, etc.).", inputSchema={
+                    "type": "object", "properties": {"language": {"type": "string", "description": "Filter by language: swiftui, kotlin, python..."}}}),
+                Tool(name="locapb_uskill_read", description="Read an installed user skill (SKILL.md or a reference file).", inputSchema={
+                    "type": "object", "properties": {"name": {"type": "string"}, "ref": {"type": "string", "description": "Reference file name (without .md)"}}, "required": ["name"]}),
+                Tool(name="locapb_uskill_refs", description="List available reference files for an installed skill.", inputSchema={
+                    "type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
+                Tool(name="locapb_uskill_search", description="Search installed user skills by keyword.", inputSchema={
+                    "type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}),
                 # --- WORKSPACE (4) ---
                 Tool(name="locapb_build", description="Full graph + skills rebuild.", inputSchema={
                     "type": "object", "properties": {"force": {"type": "boolean", "default": False}}}),
@@ -223,6 +232,11 @@ class LocapbServer:
             "locapb_skill_read": self._handle_skill_read,
             "locapb_skill_list": self._handle_skill_list,
             "locapb_skill_search": self._handle_skill_search,
+            # Skills Control
+            "locapb_uskill_list": self._handle_uskill_list,
+            "locapb_uskill_read": self._handle_uskill_read,
+            "locapb_uskill_refs": self._handle_uskill_refs,
+            "locapb_uskill_search": self._handle_uskill_search,
             # Workspace
             "locapb_build": self._handle_build,
             "locapb_update": self._handle_update,
@@ -493,6 +507,40 @@ class LocapbServer:
         # Sort by score descending (most relevant first)
         results.sort(key=lambda r: r["score"], reverse=True)
         return {"results": results[:20], "count": len(results)}
+
+    # --- SKILLS CONTROL ---
+
+    def _get_registry(self):
+        from locapb.skills_control.registry import SkillsRegistry
+        return SkillsRegistry(self.workspace.workspace_dir)
+
+    async def _handle_uskill_list(self, args: dict) -> dict:
+        registry = self._get_registry()
+        skills = registry.list_skills(language=args.get("language"))
+        return {"skills": [s.to_dict() for s in skills], "count": len(skills)}
+
+    async def _handle_uskill_read(self, args: dict) -> dict:
+        registry = self._get_registry()
+        ref = args.get("ref")
+        if ref:
+            content = registry.get_reference(args["name"], ref)
+            if content:
+                return {"name": args["name"], "ref": ref, "content": content}
+            return {"error": f"Reference not found: {ref}", "available": registry.list_references(args["name"])}
+        content = registry.get_skill_content(args["name"])
+        if content:
+            return {"name": args["name"], "content": content}
+        return {"error": f"Skill not found: {args['name']}"}
+
+    async def _handle_uskill_refs(self, args: dict) -> dict:
+        registry = self._get_registry()
+        refs = registry.list_references(args["name"])
+        return {"name": args["name"], "references": refs, "count": len(refs)}
+
+    async def _handle_uskill_search(self, args: dict) -> dict:
+        registry = self._get_registry()
+        results = registry.search_skills(args["query"])
+        return {"results": [s.to_dict() for s in results], "count": len(results)}
 
     # --- WORKSPACE ---
 

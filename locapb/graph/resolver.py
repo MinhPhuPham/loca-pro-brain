@@ -107,7 +107,17 @@ def resolve_calls(graph: GraphStore) -> dict:
 
         # Score candidates by context
         source_file = _get_file_for_qname(source_qn, qname_to_file)
-        source_imports = file_imports.get(source_file, set()) if source_file else set()
+        # Collect imports from BOTH file-level AND function-level
+        source_imports: set[str] = set()
+        if source_file:
+            source_imports.update(file_imports.get(source_file, set()))
+        # Also check function's own imports (lazy imports inside function body)
+        source_imports.update(file_imports.get(source_qn, set()))
+        # Walk up the qualified name chain for parent imports
+        parts = source_qn.split("::")
+        for i in range(len(parts)):
+            parent = "::".join(parts[:i+1])
+            source_imports.update(file_imports.get(parent, set()))
         source_community = qname_to_community.get(source_qn)
 
         scored = []

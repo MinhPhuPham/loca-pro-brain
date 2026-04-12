@@ -267,14 +267,22 @@ class GraphStore:
 
     def delete_nodes_by_file(self, file_path: str) -> int:
         """Delete all nodes for a file. Returns count deleted."""
-        # First delete edges referencing these nodes
         nodes = self.get_nodes_by_file(file_path)
         qnames = [n.qualified_name for n in nodes]
+        node_ids = [n.id for n in nodes]
         if qnames:
             placeholders = ",".join("?" * len(qnames))
+            # Delete edges referencing these nodes
             self.conn.execute(
                 f"DELETE FROM edges WHERE source_qualified IN ({placeholders}) OR target_qualified IN ({placeholders})",
                 qnames + qnames,
+            )
+        if node_ids:
+            # Delete flow_memberships referencing these nodes
+            id_placeholders = ",".join("?" * len(node_ids))
+            self.conn.execute(
+                f"DELETE FROM flow_memberships WHERE node_id IN ({id_placeholders})",
+                node_ids,
             )
         cursor = self.conn.execute("DELETE FROM nodes WHERE file_path = ?", (file_path,))
         self.conn.commit()

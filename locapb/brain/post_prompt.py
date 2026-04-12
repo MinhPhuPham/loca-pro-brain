@@ -60,9 +60,17 @@ def post_prompt_learning(
 
     extraction = extract_all(user_input, tool_outputs)
 
+    # Classify task type for pattern matching
+    task_type = None
+    if graph:
+        from locapb.brain.intent import classify_intent
+        intent = classify_intent(user_input, None, graph)
+        task_type = intent.task_type
+
     prompt_id = memory.log_prompt(
         user_input=user_input,
         session_id=session_id,
+        task_type=task_type,
         files_touched=files_changed,
         nodes_involved=nodes_involved[:20],
     )
@@ -82,13 +90,28 @@ def post_prompt_learning(
         if vectors and check_duplicate(d.decision, wing, room, vectors):
             continue
 
-        # Check for superseding
+        # Check for superseding: exact topic match OR content contradiction
         existing = memory.find_decision_by_topic(d.topic)
         if existing and existing.decision != d.decision:
             memory.supersede_decision(existing.id)
             stats["decisions_superseded"] += 1
             if vectors:
                 vectors.update_metadata(f"decision_{existing.id}", {"status": "superseded"})
+
+        # Also check: does this decision contradict an existing one?
+        # Look for "switch from X to Y" or "instead of X use Y" patterns
+        import re
+        switch_match = re.search(r"(?:switch|chang|replac|instead of|move)\w*\s+(?:from\s+)?(\w+)", d.decision, re.IGNORECASE)
+        if switch_match:
+            old_thing = switch_match.group(1).lower()
+            # Find active decisions mentioning the old thing
+            active = memory.get_active_decisions(limit=20)
+            for existing_dec in active:
+                if old_thing in existing_dec.decision.lower() and existing_dec.decision != d.decision:
+                    memory.supersede_decision(existing_dec.id)
+                    stats["decisions_superseded"] += 1
+                    if vectors:
+                        vectors.update_metadata(f"decision_{existing_dec.id}", {"status": "superseded"})
 
         importance = compute_importance("decision", d.confidence, d.category)
 
@@ -153,10 +176,8 @@ def post_prompt_learning(
     if outcome != "pending":
         memory.update_prompt_outcome(prompt_id, outcome)
 
-        # Get recent prompt's task_type to find matching patterns
-        recent = memory.get_recent_prompts(limit=1)
-        if recent and recent[0].task_type:
-            task_type = recent[0].task_type
+        # Reinforce/weaken patterns matching this task type
+        if task_type:
             patterns = memory.get_patterns(task_type=task_type)
 
             for p in patterns:

@@ -1,8 +1,21 @@
-"""Language configuration registry for Tree-sitter parsing."""
+"""Language configuration registry for Tree-sitter parsing.
+
+Each language defines:
+- extensions: which file extensions it handles
+- tree_sitter_package: the grammar module to load
+- AST node types: which node types map to functions, classes, imports, calls
+- test_patterns: how to detect test files/functions
+- call_resolver_hints: language-specific hints for cross-file resolution
+
+The parser dispatches on file extension → LanguageConfig → generic extraction
+using the node type lists. Language-specific logic (decorators, extensions,
+view composition) is handled by optional handler functions.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Callable, Any
 
 
 @dataclass
@@ -11,16 +24,41 @@ class LanguageConfig:
 
     name: str
     extensions: list[str]
-    tree_sitter_package: str  # e.g. "tree_sitter_python"
+    tree_sitter_package: str
 
-    # Tree-sitter query patterns for extracting nodes
+    # AST node types that define functions (extracted as Function nodes)
+    function_types: list[str] = field(default_factory=list)
+
+    # AST node types that define classes/structs/interfaces/protocols
+    class_types: list[str] = field(default_factory=list)
+
+    # AST node types for imports
+    import_types: list[str] = field(default_factory=list)
+
+    # AST node types for function/method calls
+    call_types: list[str] = field(default_factory=list)
+
+    # AST node types that wrap definitions (e.g., decorated_definition in Python)
+    wrapper_types: list[str] = field(default_factory=list)
+
+    # Patterns to detect test files/functions
+    test_patterns: list[str] = field(default_factory=list)
+
+    # Language-specific patterns for the resolver
+    # e.g., "self." prefix handling, extension function receivers
+    self_prefixes: list[str] = field(default_factory=list)
+
+    # Entry point detection patterns
+    entry_patterns: list[str] = field(default_factory=list)
+
+    # Framework decorators that indicate entry points
+    entry_decorators: list[str] = field(default_factory=list)
+
+    # Old fields kept for backward compatibility
     function_query: str = ""
     class_query: str = ""
     import_query: str = ""
     call_query: str = ""
-    test_patterns: list[str] = field(default_factory=list)
-
-    # Decorator/annotation patterns
     decorator_query: str = ""
 
 
@@ -62,40 +100,14 @@ try:
 except ImportError:
     pass
 
-# F11: Phase 3 languages — v3 §15
-try:
-    from locapb.graph.languages.java_lang import JAVA_CONFIG  # noqa: E402
-    register_language(JAVA_CONFIG)
-except ImportError:
-    pass
-
-try:
-    from locapb.graph.languages.csharp_lang import CSHARP_CONFIG  # noqa: E402
-    register_language(CSHARP_CONFIG)
-except ImportError:
-    pass
-
-try:
-    from locapb.graph.languages.ruby_lang import RUBY_CONFIG  # noqa: E402
-    register_language(RUBY_CONFIG)
-except ImportError:
-    pass
-
-try:
-    from locapb.graph.languages.php_lang import PHP_CONFIG  # noqa: E402
-    register_language(PHP_CONFIG)
-except ImportError:
-    pass
-
-try:
-    from locapb.graph.languages.swift_lang import SWIFT_CONFIG  # noqa: E402
-    register_language(SWIFT_CONFIG)
-except ImportError:
-    pass
-
-try:
-    from locapb.graph.languages.kotlin_lang import KOTLIN_CONFIG  # noqa: E402
-    register_language(KOTLIN_CONFIG)
-except ImportError:
-    pass
-
+# Phase 3 languages
+for mod_name, config_name in [
+    ("java_lang", "JAVA_CONFIG"), ("csharp_lang", "CSHARP_CONFIG"),
+    ("ruby_lang", "RUBY_CONFIG"), ("php_lang", "PHP_CONFIG"),
+    ("swift_lang", "SWIFT_CONFIG"), ("kotlin_lang", "KOTLIN_CONFIG"),
+]:
+    try:
+        mod = __import__(f"locapb.graph.languages.{mod_name}", fromlist=[config_name])
+        register_language(getattr(mod, config_name))
+    except (ImportError, AttributeError):
+        pass

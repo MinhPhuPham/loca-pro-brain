@@ -47,9 +47,10 @@ class Intent:
 # --- Task Type Classification ---
 
 TASK_TYPE_PATTERNS = [
-    ("bug_fix", [r"\bfix\b", r"\bbug\b", r"\berror\b", r"\bissue\b", r"\bbroken\b",
-                 r"\bcrash\b", r"\bfail\b", r"\bwrong\b", r"\bincorrect\b"]),
-    ("feature", [r"\badd\b", r"\bcreate\b", r"\bimplement\b", r"\bbuild\b",
+    ("bug_fix", [r"\bfix(?:ed|ing|es)?\b", r"\bbug\b", r"\berror\b", r"\bissue\b", r"\bbroken\b",
+                 r"\bcrash(?:ed|ing|es)?\b", r"\bfail(?:ed|ing|s)?\b", r"\bwrong\b", r"\bincorrect\b",
+                 r"\bnull\b", r"\bcheck\b"]),
+    ("feature", [r"\badd(?:ed|ing|s)?\b", r"\bcreate[ds]?\b", r"\bimplement(?:ed|ing|s)?\b", r"\bbuild\b",
                  r"\bnew\b", r"\bintroduce\b", r"\bsupport\b"]),
     ("refactor", [r"\brefactor\b", r"\bclean\b", r"\brestructure\b", r"\breorganize\b",
                   r"\bsimplify\b", r"\bextract\b", r"\bmove\b"]),
@@ -108,11 +109,23 @@ def classify_intent(task: str, files_hint: list[str] | None, graph: GraphStore) 
             break
 
     # Step 3: Find target nodes
+    # First: extract explicit code terms (CamelCase, snake_case, quoted, file paths)
     code_terms = _extract_code_terms(task)
     candidates = []
     for term in code_terms:
         nodes = graph.search_nodes(term, limit=3)
         candidates.extend(nodes)
+
+    # Second: if no code terms found, search graph with meaningful words from the task
+    # This catches "fix resolver scoring" → finds resolver.py functions
+    if not candidates:
+        stop_words = {"the", "a", "an", "is", "in", "on", "to", "for", "of", "and", "or",
+                      "fix", "add", "create", "implement", "how", "what", "why", "where",
+                      "bug", "error", "issue", "new", "update", "change", "remove", "delete"}
+        meaningful = [w for w in task_lower.split() if w not in stop_words and len(w) > 2]
+        for word in meaningful[:5]:
+            nodes = graph.search_nodes(word, limit=3)
+            candidates.extend(nodes)
 
     if files_hint:
         for f in files_hint:

@@ -124,11 +124,10 @@ class MemoryStack:
         """
         sections: list[str] = []
 
-        # Semantic search on intent keywords with hierarchical filtering (F1)
+        # Semantic search on intent keywords with hierarchical filtering
         if keywords:
             query = " ".join(keywords)
             filters: dict[str, Any] = {"status": "active"}
-            # F1: Wing/room filters — +34pp recall (MemPalace §3)
             if wing:
                 filters["wing"] = wing
             if room:
@@ -137,6 +136,14 @@ class MemoryStack:
                 filters["community"] = target_communities
 
             search_results = self.vectors.search(query=query, filters=filters, top_k=5)
+
+            # Fallback: if room-scoped search returns nothing, try without room filter
+            if not search_results and room:
+                broader_filters = {"status": "active"}
+                if wing:
+                    broader_filters["wing"] = wing
+                search_results = self.vectors.search(query=query, filters=broader_filters, top_k=5)
+
             if search_results:
                 sections.append("## Relevant Context")
                 for r in search_results:
