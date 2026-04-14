@@ -28,6 +28,19 @@ def _should_ignore(path: str, patterns: list[str]) -> bool:
     return False
 
 
+def _load_locapbignore(repo_root: Path) -> list[str]:
+    """Load .locapbignore patterns from the repo root."""
+    ignore_file = repo_root / ".locapbignore"
+    if ignore_file.exists():
+        patterns = []
+        for line in ignore_file.read_text().split("\n"):
+            line = line.strip()
+            if line and not line.startswith("#"):
+                patterns.append(line.rstrip("/"))
+        return patterns
+    return []
+
+
 def _collect_source_files(
     repo_root: Path,
     config: Config,
@@ -36,12 +49,16 @@ def _collect_source_files(
     files: list[Path] = []
     max_size = config.max_file_size_kb * 1024
 
+    # Merge config ignore patterns with .locapbignore
+    ignore_patterns = list(config.ignore_patterns)
+    ignore_patterns.extend(_load_locapbignore(repo_root))
+
     for path in repo_root.rglob("*"):
         if not path.is_file():
             continue
 
         rel = str(path.relative_to(repo_root))
-        if _should_ignore(rel, config.ignore_patterns):
+        if _should_ignore(rel, ignore_patterns):
             continue
 
         if path.stat().st_size > max_size:
@@ -197,15 +214,52 @@ def full_build(
     }
 
 
+def _find_dependents(graph: GraphStore, changed_files: list[str], max_depth: int = 2, max_files: int = 500) -> list[str]:
+    """Find files that depend on changed files (CRG pattern).
+
+    When payment.py changes, files that import payment.py need re-parsing too.
+    Uses 2-hop reverse BFS on IMPORTS_FROM edges.
+    """
+    dependents: set[str] = set()
+    queue = list(changed_files)
+    seen = set(changed_files)
+    depth = 0
+
+    while queue and depth < max_depth and len(dependents) < max_files:
+        next_queue: list[str] = []
+        for file_path in queue:
+            # Find files that import from this file
+            # The edge target matches the file stem (e.g., "locapb.graph.store" for store.py)
+            file_stem = file_path.replace("/", ".").removesuffix(".py").removesuffix(".ts").removesuffix(".js")
+            importers = graph.conn.execute(
+                """SELECT DISTINCT substr(source_qualified, 1, instr(source_qualified || '::', '::') - 1) as src_file
+                   FROM edges
+                   WHERE kind = 'IMPORTS_FROM'
+                   AND (target_qualified LIKE ? OR target_qualified LIKE ?)
+                """,
+                (f"%{file_stem}%", f"%{file_path.split('/')[-1].split('.')[0]}%"),
+            ).fetchall()
+            for r in importers:
+                src_file = r["src_file"]
+                if src_file and src_file not in seen:
+                    seen.add(src_file)
+                    dependents.add(src_file)
+                    next_queue.append(src_file)
+        queue = next_queue
+        depth += 1
+
+    return list(dependents)[:max_files]
+
+
 def incremental_update(
     repo_root: Path,
     graph: GraphStore,
     config: Config,
     since: str = "HEAD~1",
 ) -> dict:
-    """Incremental update: only re-parse files changed since the given commit.
+    """Incremental update: re-parse changed files AND their dependents (CRG pattern).
 
-    Returns stats dict: {changed_files, parsed, deleted, errors}
+    Returns stats dict: {changed_files, dependents, parsed, deleted, errors}
     """
     # Get changed files from git
     try:
@@ -234,11 +288,15 @@ def incremental_update(
     except (subprocess.TimeoutExpired, FileNotFoundError):
         pass
 
+    # Find dependent files (files that import changed files)
+    dependents = _find_dependents(graph, changed_files)
+    all_files = list(set(changed_files + dependents))
+
     parsed = 0
     deleted = 0
     errors = 0
 
-    for rel_path in changed_files:
+    for rel_path in all_files:
         if _should_ignore(rel_path, config.ignore_patterns):
             continue
 
@@ -275,6 +333,7 @@ def incremental_update(
 
     return {
         "changed_files": len(changed_files),
+        "dependents": len(dependents),
         "parsed": parsed,
         "deleted": deleted,
         "errors": errors,

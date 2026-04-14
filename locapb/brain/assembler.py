@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
 
 from locapb.brain.intent import Intent
 from locapb.brain.skill_selector import SkillFile
@@ -71,10 +72,16 @@ def assemble_payload(
     sections.append(intent_section)
     used += tokens
 
-    # Priority 2: Graph context
+    # Priority 2: Graph context (auto-select format by blast radius size)
     if impact and impact.total_count > 0:
         max_graph = min(400, total_budget - used)
-        graph_section = _format_graph(impact, intent, max_tokens=max_graph)
+        if impact.total_count > 15:
+            # Large blast radius: use compact AAAK format (~30 tokens/function)
+            graph_section = _format_graph_compact(impact, max_nodes=20)
+        else:
+            # Small blast radius: use detailed format
+            graph_section = _format_graph(impact, intent, max_tokens=max_graph)
+        graph_section = truncate_to_tokens(graph_section, max_graph)
         tokens = estimate_tokens(graph_section)
         sections.append(graph_section)
         used += tokens
@@ -160,6 +167,33 @@ def _format_graph(impact: ImpactResult, intent: Intent, max_tokens: int) -> str:
 
     result = "\n".join(lines)
     return truncate_to_tokens(result, max_tokens)
+
+
+def _format_graph_compact(impact: ImpactResult, max_nodes: int = 20) -> str:
+    """AAAK-style compact view: ~30 tokens per function.
+
+    Format: file|func(params)→ret|callers:N|risk:★★★
+    Used when blast radius is large (>10 nodes) for token efficiency.
+    """
+    lines = ["## Code Context (compact)"]
+    sorted_nodes = sorted(impact.all_nodes, key=lambda x: x.risk_score, reverse=True)
+
+    for n in sorted_nodes[:max_nodes]:
+        if n.kind == "File":
+            continue
+        module = Path(n.file_path).stem if n.file_path else "?"
+        params = n.params[:30] if n.params else ""
+        ret = n.return_type[:15] if n.return_type else ""
+        stars = "!" * min(5, int(n.risk_score * 5) + 1)
+        line = f"{module}|{n.name}"
+        if params:
+            line += f"({params})"
+        if ret:
+            line += f"→{ret}"
+        line += f"|{stars}"
+        lines.append(line)
+
+    return "\n".join(lines)
 
 
 def _graph_stats(impact: ImpactResult | None) -> dict:

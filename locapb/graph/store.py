@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS edges (
     source_qualified  TEXT NOT NULL,
     target_qualified  TEXT NOT NULL,
     kind              TEXT NOT NULL CHECK (kind IN (
-        'CALLS','IMPORTS_FROM','INHERITS','IMPLEMENTS','CONTAINS','TESTED_BY','DEPENDS_ON'
+        'CALLS','IMPORTS_FROM','INHERITS','IMPLEMENTS','CONTAINS','TESTED_BY','DEPENDS_ON',
+        'WRITES_DB','CALLS_EXTERNAL','RAISES','EMITS_EVENT','WRITES_FILE'
     )),
     line              INTEGER,
     weight            REAL DEFAULT 1.0,
@@ -342,13 +343,36 @@ class GraphStore:
         return [Node.from_row(r) for r in rows]
 
     def get_tests_for(self, qualified_name: str) -> list[Node]:
-        """Get test nodes for the given node."""
+        """Get test nodes for the given node (direct TESTED_BY edges only)."""
         rows = self.conn.execute(
             """SELECT n.* FROM nodes n
                JOIN edges e ON e.source_qualified = n.qualified_name
                WHERE e.target_qualified = ? AND e.kind = 'TESTED_BY'
             """,
             (qualified_name,),
+        ).fetchall()
+        return [Node.from_row(r) for r in rows]
+
+    def get_transitive_tests(self, qualified_name: str, max_depth: int = 3) -> list[Node]:
+        """Get tests reachable through N hops of the call graph (CRG pattern).
+
+        If test_checkout calls checkout() which calls processPayment(),
+        then test_checkout transitively covers processPayment.
+        """
+        rows = self.conn.execute(
+            """WITH RECURSIVE reach(qn, depth) AS (
+                   SELECT ?, 0
+                   UNION
+                   SELECT e.source_qualified, r.depth + 1
+                   FROM reach r
+                   JOIN edges e ON e.target_qualified = r.qn
+                   WHERE r.depth < ? AND e.kind IN ('CALLS', 'TESTED_BY')
+               )
+               SELECT DISTINCT n.* FROM nodes n
+               JOIN reach r ON n.qualified_name = r.qn
+               WHERE n.kind = 'Test'
+            """,
+            (qualified_name, max_depth),
         ).fetchall()
         return [Node.from_row(r) for r in rows]
 

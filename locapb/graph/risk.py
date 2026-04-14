@@ -44,13 +44,31 @@ def compute_risk_scores(graph: GraphStore, weights: dict | None = None) -> dict[
         caller_counts[r["target_qualified"]] = r["cnt"]
     max_callers = max(caller_counts.values()) if caller_counts else 1
 
-    # Pre-compute test coverage
+    # Pre-compute test coverage (transitive: 3 hops via call graph)
     tested_nodes = set()
+    # Direct TESTED_BY edges
     test_edges = graph.conn.execute(
         "SELECT target_qualified FROM edges WHERE kind = 'TESTED_BY'"
     ).fetchall()
     for r in test_edges:
         tested_nodes.add(r["target_qualified"])
+    # Transitive: functions called BY directly-tested functions are also covered
+    for tested_qn in list(tested_nodes):
+        transitive = graph.conn.execute(
+            """WITH RECURSIVE reach(qn, depth) AS (
+                   SELECT ?, 0
+                   UNION
+                   SELECT e.target_qualified, r.depth + 1
+                   FROM reach r JOIN edges e ON e.source_qualified = r.qn
+                   WHERE r.depth < 3 AND e.kind = 'CALLS'
+                     AND e.target_qualified IN (SELECT qualified_name FROM nodes)
+               )
+               SELECT DISTINCT qn FROM reach WHERE depth > 0
+            """,
+            (tested_qn,),
+        ).fetchall()
+        for r in transitive:
+            tested_nodes.add(r["qn"])
 
     # Pre-compute flow membership
     flow_nodes = set()

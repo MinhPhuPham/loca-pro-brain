@@ -9,7 +9,7 @@
 | [memory.md](memory.md) | Layer 2: Memory — 4-layer stack, Wing/Room/Hall, learning loop, temporal KG |
 | [brain.md](brain.md) | Layer 5: Brain Router — intent, sizing, assembly, workflows, post-prompt |
 | [skills.md](skills.md) | Layer 4: Skills — auto-generated docs, GRAPH_REPORT, regeneration triggers |
-| [integration.md](integration.md) | MCP tools (30), hooks (Claude/Codex/Cursor), config reference |
+| [integration.md](integration.md) | MCP tools (34), hooks (Claude/Codex/Cursor), skills control, config reference |
 
 ## Legacy
 

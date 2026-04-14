@@ -2,20 +2,24 @@
 
 ## System Design
 
-locapb is a local-first MCP server with 5 layers:
+locapb is a local-first MCP server with 5 layers. The graph and memory engines are **bridged** — graph topology expands memory search, and memory decisions feed back into skill generation.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │  Layer 5: Brain Router                                          │
 │  Intent → Size → Graph Context → Memory → Skills → Assemble    │
-│  Single entry point: analyze()  Target: <1ms warm               │
-├────────────┬────────────┬────────────┬──────────────────────────┤
-│ Layer 1    │ Layer 2    │ Layer 3    │ Layer 4                  │
-│ Code Graph │ Memory     │ Session    │ Skill Generator          │
-│            │ Palace     │ Wiki       │                          │
-│ graph.db   │ memory.db  │ (planned)  │ skills/*.md              │
-│ SQLite WAL │ SQLite WAL │            │ auto-generated           │
-└────────────┴────────────┴────────────┴──────────────────────────┘
+│  Single entry point: analyze()  Measured: 9.2ms, 585 tokens    │
+├────────────┬────────────────────┬──────────────────────────────┤
+│ Layer 1    │ Layer 2            │ Layer 4                      │
+│ Code Graph │ Memory Palace      │ Skill Generator              │
+│            │                    │                              │
+│ graph.db   │ memory.db          │ skills/*.md                  │
+│ 490 nodes  │ Wing/Room/Hall     │ 16 files, 3,857 tokens      │
+│ 2,933 edges│ 4-layer stack      │ auto-generated               │
+│ 33 clusters│ graph-expanded L2  │                              │
+└────────────┴────────────────────┴──────────────────────────────┘
+      ↑ graph boosts memory          ↑ memory feeds skills
+      └────── bridged ───────────────┘
 ```
 
 ## Data Flow
@@ -24,189 +28,198 @@ locapb is a local-first MCP server with 5 layers:
 User prompt
     │
     ▼
-Brain Router ─── classify_intent() ──── "bug_fix, processPayment"
-    │
-    ├── Graph:  BFS blast radius (35 affected, 1.6ms)
-    ├── Memory: L0 identity + L1 decisions + L2 recall (0.2ms)
-    ├── Skills: CONVENTIONS.md + module doc (token-budgeted)
-    │
-    ▼
-Assembled context (~320 tokens) ──► Network LLM ──► correct fix
-    │
-    ▼
-Post-prompt learning ──► extract decisions/facts ──► memory.db
+Brain Router
+    ├── 1. INTENT:   classify_intent() → bug_fix, resolver, single_function    (rule-based)
+    ├── 2. SIZE:     size_task() → small/medium/big                            (5-factor score)
+    ├── 3. GRAPH:    get_impact_radius() → 11 affected nodes, 2.7ms           (recursive CTE BFS)
+    ├── 4. MEMORY:   gather(L0+L1+L2) → identity + decisions + expanded search (graph-expanded)
+    ├── 5. SKILLS:   select_skills() → CONVENTIONS + module doc               (intent-scoped)
+    ├── 6. ASSEMBLE: assemble_payload() → 585 tokens within 2,000 budget      (priority-ordered)
+    ├── 7. WORKFLOW: suggested_workflow → step-by-step guide                   (per task type)
+    └── 8. LEARN:    post_prompt_learning() → extract decisions/facts          (automatic)
+           │
+           ▼
+    Memory writes: decisions superseded, facts invalidated, patterns reinforced
+           │
+           ▼
+    Next prompt gets richer context (without re-reading code)
 ```
+
+## The Graph↔Memory Bridge
+
+The graph and memory don't operate separately — they're connected:
+
+| Direction | How | Example |
+|-----------|-----|---------|
+| Graph → Memory search | L2 expands keywords with graph callees | Ask about `processPayment` → also searches for "stripe", "charge" |
+| Graph → Memory learning | `locapb learn` maps git diff → graph nodes → memory facts | "processPayment lines 42-45 changed → affects refund flow" |
+| Memory → Skills | Decisions + patterns feed CONVENTIONS.md, WORKFLOWS.md | "use guard clauses" → appears in skill files |
+| Graph → Risk | 5-factor risk scoring uses graph topology | Callers, tests, flows, communities, security keywords |
+| Graph → Side effects | Parser detects WRITES_DB, CALLS_EXTERNAL, RAISES | "processPayment WRITES_DB via session.commit" |
 
 ## Layer Summary
 
 ### Layer 1: Code Graph (`locapb/graph/`)
 
-**10 files, 3,154 lines**
+**19 files, 3,535 lines** — 11 languages, parallel parsing, cross-file resolution
 
-Parses source code with Tree-sitter, builds a SQLite graph of function relationships.
+| Component | Lines | What it does |
+|-----------|-------|-------------|
+| store.py | 558 | SQLite WAL, nodes/edges/flows/communities, BFS recursive CTE, FTS5 |
+| parser.py | 727 | Tree-sitter AST → nodes + edges, side-effect detection, decorated_definition support |
+| resolver.py | 287 | Cross-file call resolution: 3-pass, import-aware scoring (31% → internal calls) |
+| incremental.py | 380 | Parallel parsing (8 workers), SHA-256 skip, .locapbignore, dependent file discovery |
+| risk.py | 145 | 5-factor scoring: callers(0.25), transitive_tests(0.25), security(0.15), flows(0.15), crossing(0.20) |
+| communities.py | 266 | Leiden clustering (weighted edges) + oversized split (>50) + file-based fallback |
+| flows.py | 178 | Entry-point detection (3 criteria), flow tracing, 3-factor criticality |
+| god_nodes.py | 42 | Top-N most-connected entities (excludes File/CONTAINS) |
+| export_html.py | 331 | Interactive vis.js: force-directed, search, risk badges, community toggle |
+| languages/ | 680 | Python, TypeScript/JS, Go, Rust, Java, C#, Ruby, PHP, Swift, Kotlin |
 
-| Component | File | What it does |
-|-----------|------|-------------|
-| Store | `store.py` (550) | SQLite schema, upsert, BFS recursive CTE, FTS5 |
-| Parser | `parser.py` (745) | Tree-sitter AST → nodes + edges |
-| Resolver | `resolver.py` (277) | Cross-file call resolution (0% → 60% linked) |
-| Incremental | `incremental.py` (365) | Parallel parsing, SHA-256 skip, watch mode |
-| Risk | `risk.py` (131) | 5-factor scoring: callers, tests, security, flows, crossing |
-| Communities | `communities.py` (266) | Leiden clustering + oversized split + file-based fallback |
-| Flows | `flows.py` (178) | Entry-point detection, flow tracing, criticality |
-| God Nodes | `god_nodes.py` (42) | Top-N most-connected entities |
-| Languages | `languages/*.py` | Python, TypeScript/JS, Go, Rust, Java, C#, Ruby, PHP, Swift, Kotlin |
+**Edge types** (12 total, 7 structural + 5 side-effect):
+
+| Edge | Weight | Purpose |
+|------|--------|---------|
+| CALLS | 1.0 | Function call |
+| INHERITS | 0.8 | Class inheritance |
+| IMPLEMENTS | 0.7 | Interface/protocol conformance |
+| DEPENDS_ON | 0.6 | Module dependency |
+| IMPORTS_FROM | 0.5 | Import statement |
+| TESTED_BY | 0.4 | Test → target mapping |
+| CONTAINS | 0.3 | File → class → method nesting |
+| WRITES_DB | — | Side effect: database write (session.commit, .save) |
+| CALLS_EXTERNAL | — | Side effect: external API call (httpx, requests) |
+| RAISES | — | Side effect: exception raised |
+| EMITS_EVENT | — | Side effect: event emitted |
+| WRITES_FILE | — | Side effect: file write |
 
 ### Layer 2: Memory Palace (`locapb/memory/`)
 
-**6 files, 2,286 lines**
+**6 files, 2,377 lines** — hierarchical, graph-expanded, self-learning
 
-Persistent memory with hierarchical metadata. Learns from every session.
+| Component | Lines | What it does |
+|-----------|-------|-------------|
+| store.py | 1,023 | SQLite: documents(Wing/Room/Hall), decisions, facts(temporal), patterns, wiki, plans |
+| layers.py | 228 | 4-layer stack: L0(identity+protocol), L1(importance-scored), L2(graph-expanded), L3(RRF) |
+| hierarchy.py | 187 | Wing/Room/Hall assignment, importance×0.7+recency×0.3, freshness badges, dedup |
+| learning.py | 370 | Session learning: git diff → line-range → function-level → BFS → AI summary → memory |
+| extractor.py | 320 | Rule-based: 12 decision signals, 5 entity patterns, 3 fact patterns, outcome detection |
+| vectors.py | 213 | VectorBackend protocol: FTS5 default, ChromaDB optional |
 
-| Component | File | What it does |
-|-----------|------|-------------|
-| Store | `store.py` (1,023) | Documents, decisions, facts, patterns, wiki pages, plans |
-| Layers | `layers.py` (221) | 4-layer stack: L0 identity → L1 decisions → L2 recall → L3 deep |
-| Hierarchy | `hierarchy.py` (187) | Wing/Room/Hall assignment, importance scoring, freshness, dedup |
-| Learning | `learning.py` (334) | Session learning: git diff → graph → AI summary → memory |
-| Extractor | `extractor.py` (308) | Rule-based: 9 decision signals, 5 entity patterns, outcome detection |
-| Vectors | `vectors.py` (213) | FTS5 default, ChromaDB optional |
+**Self-learning lifecycle** (verified 9/9 checks):
+
+| Step | What happens | Verified |
+|------|-------------|----------|
+| Extract decisions | "use guard clauses" → decision with importance=0.72 | PASS |
+| Extract entities | "Alice owns auth" → Alice (person) | PASS |
+| Extract facts | "payment uses Stripe" → temporal fact | PASS |
+| Supersede conflicts | "use Redis" → "switch to Memcached" → Redis superseded | PASS |
+| Invalidate facts | "Alice owns auth" → "Alice owns payment" → old fact ended | PASS |
+| Reinforce patterns | Success +0.10, failure -0.15 effectiveness | PASS |
+| Questions don't pollute | "how does X work" → 0 new decisions | PASS |
+| Memory bounded | 25 prompts → 2 decisions, 4 KB | PASS |
+| Duplicate prevention | Same decision twice → stored once | PASS |
 
 ### Layer 4: Skill Generator (`locapb/skills/`)
 
-**2 files, 557 lines**
-
-Auto-generates LLM-optimized markdown from graph + memory.
+**2 files, 557 lines** — 16 auto-generated files, token-budgeted
 
 | File | Max tokens | Source |
 |------|-----------|--------|
-| `ARCHITECTURE.md` | 800 | Graph communities + god nodes |
-| `CONVENTIONS.md` | 300 | Memory decisions + code patterns |
-| `GRAPH_REPORT.md` | 1,000 | Full audit: stats, risks, gaps, confidence |
-| `RISK-ZONES.md` | 200 | Top-10 nodes by risk score |
-| `DEPENDENCY-MAP.md` | 300 | Cross-community edges |
-| `TEST-MAP.md` | 200 | TESTED_BY edge gaps |
-| `WORKFLOWS.md` | 400 | Success patterns by task type |
-| `ERROR-PATTERNS.md` | 200 | Failure history |
-| `modules/<cluster>.md` | 400 each | Per-community deep dive |
+| ARCHITECTURE.md | 800 | Graph communities + god nodes + decisions |
+| CONVENTIONS.md | 300 | Memory decisions + AST naming patterns (snake_case 38/50) |
+| GRAPH_REPORT.md | 1,000 | Full audit: stats, risks, confidence, gaps |
+| RISK-ZONES.md | 200 | Top nodes by risk + untested functions |
+| DEPENDENCY-MAP.md | 300 | Cross-community import edges |
+| TEST-MAP.md | 200 | Test→target mappings |
+| WORKFLOWS.md | 400 | Success patterns by task type |
+| ERROR-PATTERNS.md | 200 | Failure history |
+| modules/*.md | 400 each | Per-community: functions, classes, tests |
 
 ### Layer 5: Brain Router (`locapb/brain/`)
 
-**8 files, 1,464 lines**
+**8 files, 1,532 lines** — orchestrator with workflow templates
 
-Orchestrates all layers. Single entry point: `analyze()`.
-
-| Component | File | What it does |
-|-----------|------|-------------|
-| Router | `router.py` (174) | 6-step pipeline + workflow templates |
-| Intent | `intent.py` (167) | Rule-based: 8 task types, 6 actions, 4 scopes |
-| Sizer | `sizer.py` (74) | small (≤2) / medium (3-5) / big (6+) |
-| Assembler | `assembler.py` (174) | Token-budgeted assembly (2,000 cap) |
-| Skill Selector | `skill_selector.py` (102) | Context-scoped skill loading |
-| Planner | `planner.py` (212) | Graph-based step-by-step plans |
-| Post-prompt | `post_prompt.py` (186) | Auto-extraction of decisions/facts |
-| Skill Suggester | `skill_suggester.py` (375) | Match repo → 195 claude-skills |
+| Component | Lines | What it does |
+|-----------|-------|-------------|
+| router.py | 174 | 8-step analyze() pipeline + 7 workflow templates |
+| intent.py | 180 | Rule-based: 8 types, graph FTS fallback for keyword search |
+| sizer.py | 74 | 5-factor scoring → small(≤2) / medium(3-5) / big(6+) |
+| assembler.py | 190 | Token-budgeted: standard + compact(AAAK) + minimal formats |
+| skill_selector.py | 102 | Context-scoped: CONVENTIONS always, module by target, errors for bug_fix |
+| planner.py | 212 | Graph-based steps with risk + test criteria, saved as skill files |
+| post_prompt.py | 210 | Auto-extract decisions/facts, classify task type, reinforce patterns |
+| skill_suggester.py | 375 | Match repo → 195 claude-skills (keyword + optional LLM) |
 
 ## File Structure
 
-**47 modules, 10,109 lines**
+**49 modules, 11,231 lines**
 
 ```
 locapb/
-├── cli.py                          # 633  CLI: init, build, learn, update, serve, watch, status, gain, hooks, skills
+├── cli.py                          # 829  CLI: 15 commands (init, build, learn, graph, serve...)
 ├── __main__.py                     #   6  python -m locapb entry point
 │
-├── core/                           #         Foundation
+├── core/                           #         Foundation (820 lines)
 │   ├── config.py                   # 157  TOML config loader (global + workspace, deep-merge)
 │   ├── workspace.py                # 159  Git root detection, workspace hash, directory management
 │   ├── providers.py                # 460  LLM: Ollama → LM Studio → OpenRouter → Direct API → None
 │   ├── tokens.py                   #  22  Token estimation (char/4) + truncation
 │   └── security.py                 #  22  Path traversal prevention
 │
-├── graph/                          #         Layer 1: Code Graph
-│   ├── store.py                    # 550  SQLite graph: nodes, edges, BFS recursive CTE, FTS5
-│   ├── parser.py                   # 745  Tree-sitter AST → nodes + edges (Python, TS, Go, Rust...)
-│   ├── resolver.py                 # 277  Cross-file call resolution (0% → 60% linked)
-│   ├── incremental.py              # 365  Parallel build (8 workers), SHA-256 skip, watch mode
-│   ├── risk.py                     # 131  5-factor risk scoring (callers, tests, security, flows, crossing)
-│   ├── communities.py              # 266  Leiden clustering + oversized split + file-based fallback
-│   ├── flows.py                    # 178  Entry-point detection, call chain tracing, criticality
-│   ├── god_nodes.py                #  42  Top-N most-connected entities (excludes File/CONTAINS)
-│   └── languages/                  #         Tree-sitter language configs
-│       ├── python_lang.py          #  63  Python: function_definition, class_definition, imports
-│       ├── typescript_lang.py      #  68  TypeScript/JavaScript: function, class, arrow functions
-│       ├── go_lang.py              #  54  Go: function_declaration, type_declaration, imports
-│       ├── rust_lang.py            #  57  Rust: function_item, struct/enum/trait/impl, use
-│       ├── java_lang.py            #  57  Java: method_declaration, class_declaration
-│       ├── csharp_lang.py          #  64  C#: method_declaration, class_declaration
-│       ├── ruby_lang.py            #  56  Ruby: method, class, module
-│       ├── php_lang.py             #  75  PHP: function_definition, class_declaration
-│       ├── swift_lang.py           #  57  Swift: function_declaration, class_declaration
-│       └── kotlin_lang.py          #  49  Kotlin: function_declaration, class_declaration
+├── graph/                          #         Layer 1: Code Graph (3,535 lines)
+│   ├── store.py                    # 558  SQLite graph: nodes, edges(12 kinds), BFS CTE, FTS5
+│   ├── parser.py                   # 727  Tree-sitter AST → nodes + edges + side-effect detection
+│   ├── resolver.py                 # 287  Cross-file resolution: 3-pass, import-aware, func-level
+│   ├── incremental.py              # 380  Parallel build (8 workers), .locapbignore, dependents
+│   ├── risk.py                     # 145  5-factor scoring with transitive test coverage (3-hop)
+│   ├── communities.py              # 266  Leiden (weighted) + oversized split + file-based fallback
+│   ├── flows.py                    # 178  Entry-point detection, flow tracing, criticality
+│   ├── god_nodes.py                #  42  Top-N most-connected entities
+│   ├── export_html.py              # 331  Interactive vis.js graph visualization
+│   └── languages/                  #  680  11 language configs (config-driven dispatch)
+│       ├── python_lang.py          #       function_definition, class_definition, decorated_definition
+│       ├── typescript_lang.py      #       function_declaration, class/interface, export wrapping
+│       ├── swift_lang.py           #       function_declaration, class/protocol, init_declaration
+│       ├── kotlin_lang.py          #       function_declaration, class/object, companion objects
+│       └── ...                     #       Go, Rust, Java, C#, Ruby, PHP
 │
-├── memory/                         #         Layer 2: Memory Palace
-│   ├── store.py                    #1023  SQLite: documents, decisions, facts, patterns, wiki, plans
-│   ├── layers.py                   # 221  4-layer stack (L0-L3) + Memory Protocol in wake-up
+├── memory/                         #         Layer 2: Memory Palace (2,377 lines)
+│   ├── store.py                    #1023  Documents(Wing/Room/Hall), decisions, temporal facts, wiki
+│   ├── layers.py                   # 228  4-layer stack: L0+protocol, L1+importance, L2+graph, L3+RRF
 │   ├── hierarchy.py                # 187  Wing/Room/Hall assignment, importance scoring, freshness
-│   ├── learning.py                 # 334  Session learning: git diff → graph map → AI summary → memory
-│   ├── extractor.py                # 308  Rule-based: 9 decision signals, 5 entity patterns, outcomes
-│   └── vectors.py                  # 213  VectorBackend protocol: FTS5 default, ChromaDB optional
+│   ├── learning.py                 # 370  Session learning: diff ranges → function-level → BFS → memory
+│   ├── extractor.py                # 320  12 decision signals, 5 entity patterns, outcome detection
+│   └── vectors.py                  # 213  FTS5 default, ChromaDB optional
 │
-├── skills/                         #         Layer 4: Skill Generator
-│   ├── generator.py                # 454  Orchestrator: generates ARCHITECTURE, CONVENTIONS, modules...
-│   └── report.py                   # 103  GRAPH_REPORT.md: stats, god nodes, risks, confidence, gaps
+├── skills/                         #         Layer 4: Skill Generator (557 lines)
+│   ├── generator.py                # 454  Orchestrator: 8 skill types + regeneration triggers
+│   └── report.py                   # 103  GRAPH_REPORT.md: 7-section audit trail
 │
-├── brain/                          #         Layer 5: Brain Router
-│   ├── router.py                   # 174  analyze() pipeline: intent → size → graph → memory → skills
-│   ├── intent.py                   # 167  Rule-based: 8 task types, 6 actions, 4 scopes
-│   ├── sizer.py                    #  74  Score 5 factors → small (≤2) / medium (3-5) / big (6+)
-│   ├── assembler.py                # 174  Token-budgeted assembly (2,000 cap, priority ordering)
-│   ├── skill_selector.py           # 102  Load only relevant skills per intent scope
-│   ├── planner.py                  # 212  Graph-based step-by-step plans for medium/big tasks
-│   ├── post_prompt.py              # 186  Auto-extract decisions/facts after every analyze()
-│   └── skill_suggester.py          # 375  Match repo profile → 195 claude-skills (keyword + LLM)
+├── brain/                          #         Layer 5: Brain Router (1,532 lines)
+│   ├── router.py                   # 174  8-step analyze() + 7 workflow templates
+│   ├── intent.py                   # 180  8 task types, graph FTS fallback for keywords
+│   ├── sizer.py                    #  74  5-factor → small/medium/big
+│   ├── assembler.py                # 190  standard + compact(AAAK) + minimal formats
+│   ├── skill_selector.py           # 102  Intent-scoped skill loading
+│   ├── planner.py                  # 212  Graph-based step-by-step plans
+│   ├── post_prompt.py              # 210  Auto-extraction + pattern reinforcement
+│   └── skill_suggester.py          # 375  Match repo → 195 claude-skills
 │
-├── server/                         #         MCP Interface
-│   └── main.py                     # 542  MCP stdio server: 30 tools registered + dispatched
+├── server/                         #         MCP Interface (590 lines)
+│   └── main.py                     # 590  34 MCP tools + graph↔memory bridge in MemoryStack
 │
-├── hooks/                          #         Agent Integration
-│   ├── claude_code.py              # 212  Claude Code: PreToolUse/PostToolUse/Stop + hook script
-│   ├── codex.py                    #  75  Codex: .codex/config.toml + AGENTS.md
-│   ├── cursor.py                   #  68  Cursor: .cursor/mcp.json + .cursorrules
+├── hooks/                          #         Agent Integration (394 lines)
+│   ├── claude_code.py              # 212  PreToolUse + PostToolUse + Stop + hook script generator
+│   ├── codex.py                    #  75  .codex/config.toml + AGENTS.md
+│   ├── cursor.py                   #  68  .cursor/mcp.json + .cursorrules
 │   └── generic.py                  #  39  Print MCP config JSON for any agent
 │
-└── catalog/                        #         Skills Catalog
+├── skills_control/                 #         User Skills (344 lines)
+│   └── registry.py                 # 344  Install/remove/list from GitHub or local + per-workspace
+│
+└── catalog/                        #         Skills Catalog (253 lines)
     └── fetcher.py                  # 253  Clone/sync claude-skills repo, index SKILL.md frontmatter
-```
-
-### Data directory
-
-```
-~/.locapb/
-├── config.toml                     # Global config (TOML, deep-merged with defaults)
-├── skills-repo/                    # Cloned claude-skills repo (locapb skills sync)
-├── catalog/
-│   └── claude_skills.json          # Indexed skill catalog (195 skills)
-└── workspaces/
-    └── <sha256-first-16>/          # One per project (hash of repo path)
-        ├── graph.db                # SQLite WAL: nodes, edges, flows, communities
-        ├── memory.db               # SQLite WAL: documents, decisions, facts, patterns, wiki
-        ├── identity.md             # L0: project name, stack, team
-        ├── config.toml             # Per-workspace config overrides
-        ├── vectors/
-        │   └── vectors.db          # FTS5 search index (or ChromaDB)
-        ├── skills/                 # Auto-generated LLM docs
-        │   ├── ARCHITECTURE.md     # Community map, god nodes, decisions (800t)
-        │   ├── CONVENTIONS.md      # Naming, imports, test coverage (300t)
-        │   ├── GRAPH_REPORT.md     # Full audit trail (1000t)
-        │   ├── RISK-ZONES.md       # High-risk nodes + untested (200t)
-        │   ├── DEPENDENCY-MAP.md   # Import relationships (300t)
-        │   ├── TEST-MAP.md         # Test→target mappings (200t)
-        │   ├── WORKFLOWS.md        # Success patterns by task type (400t)
-        │   ├── ERROR-PATTERNS.md   # Failure history (200t)
-        │   ├── modules/            # Per-community deep dive (400t each)
-        │   └── plans/              # Saved execution plans
-        └── cache/                  # SHA-256 parse cache
 ```
 
 ## Design Decisions
@@ -214,13 +227,31 @@ locapb/
 | Decision | Choice | Why |
 |----------|--------|-----|
 | Database | SQLite WAL | Zero-dep, portable, recursive CTE for graph BFS |
-| Parsing | Tree-sitter | Multi-language AST, accurate, fast |
+| Parsing | Tree-sitter | Multi-language AST, 11 languages, parallel |
 | Search | FTS5 default | Zero-dep; ChromaDB optional for semantic |
-| LLM | Ollama → OpenRouter → None | Free local-first, rule-based works without LLM |
-| Memory hierarchy | Wing/Room/Hall | +34pp recall (MemPalace benchmark) |
+| LLM | Ollama → LM Studio → OpenRouter → Direct → None | Free local-first, works without any LLM |
+| Memory | Wing/Room/Hall + importance scoring | +34pp recall (MemPalace benchmark) |
+| Graph↔Memory | L2 expanded by graph callees | Asking about function X also finds memories about X's callees |
 | Edge confidence | EXTRACTED/INFERRED/AMBIGUOUS | Separate certain vs uncertain relationships |
-| Parallel parsing | ProcessPoolExecutor 8 workers | 3-5x speedup on large repos |
+| Side effects | WRITES_DB/CALLS_EXTERNAL/RAISES | Graph answers "what does it DO" not just "what does it call" |
+| Parallel parsing | ProcessPoolExecutor 8 workers | 3-5x speedup, SHA-256 skip unchanged |
 | Memory pruning | Top-10 × top-5 cap + 30-day expiry | Prevents unbounded fact growth |
+| Session learning | Line-range diff → function-level | "line 42-45 changed" not "file changed" |
+| Dependent discovery | 2-hop reverse BFS on imports | Changed file → re-parse files that import it |
+| Transitive tests | 3-hop recursive CTE | test_checkout → checkout → processPayment = covered |
+| Compact format | AAAK-style (module|func|risk) | ~30 tokens/function for large blast radius |
+
+## Performance (measured on locapb's own 64-file codebase)
+
+| Operation | Time | Notes |
+|-----------|------|-------|
+| Full build | 0.9s | 64 files, parallel, includes resolve + communities + risk |
+| analyze() | 9.2ms | Intent → graph → memory → skills → assemble (585 tokens) |
+| BFS depth=2 | 2.7ms | Recursive CTE on 490 nodes |
+| FTS search | 0.1ms | SQLite FTS5 |
+| Memory gather | 0.2ms | L0 + L1 + L2 with graph expansion |
+| Incremental update | 0.1s | Only changed files + dependents |
+| Session learning | 0.2s | Git diff → line-range → function-level → memory |
 
 ## Database Schemas
 
@@ -231,7 +262,11 @@ nodes:        id, qualified_name, kind, name, file_path, line_start, line_end,
               file_hash, params, return_type, modifiers, community_id, risk_score,
               confidence (EXTRACTED|INFERRED|AMBIGUOUS), extra
 
-edges:        id, source_qualified, target_qualified, kind, line, weight, confidence
+edges:        id, source_qualified, target_qualified, kind (12 types), line,
+              weight, confidence
+              Structural: CALLS, IMPORTS_FROM, INHERITS, IMPLEMENTS, CONTAINS,
+                          TESTED_BY, DEPENDS_ON
+              Side-effect: WRITES_DB, CALLS_EXTERNAL, RAISES, EMITS_EVENT, WRITES_FILE
 
 flows:        id, name, entry_point, criticality, node_chain, created_at
 flow_memberships:  node_id, flow_id

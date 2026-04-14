@@ -13,26 +13,29 @@ analyze("fix null check in processPayment")
     ├── 4. MEMORY    gather(L0+L1+L2)      → identity + decisions + patterns
     ├── 5. SKILLS    select_skills()       → CONVENTIONS.md + module doc
     ├── 6. ASSEMBLE  assemble_payload()    → ~320 tokens, within 2,000 budget
-    ├── 7. WORKFLOW  suggested_workflow     → step-by-step guide for agent
-    └── 8. LEARN     post_prompt_learning()→ extract decisions/facts from text
+    │
+    ├── +  WORKFLOW  suggested_workflow     → step-by-step guide for agent
+    └── +  LEARN     post_prompt_learning()→ extract decisions/facts from text
 ```
 
 ## Intent Classification
 
-Rule-based, no LLM needed. 8 task types:
+Rule-based, no LLM needed. 7 regex-matched types + `general` default:
 
 | Type | Trigger words |
 |------|--------------|
-| `bug_fix` | fix, bug, error, broken, crash |
-| `feature` | add, create, implement, build, new |
-| `refactor` | refactor, clean, restructure |
-| `migration` | migrate, upgrade, convert, switch |
-| `question` | how, what, where, why, explain |
-| `debug` | debug, trace, investigate, log |
-| `review` | review, check, audit |
-| `deploy` | deploy, release, ship |
+| `bug_fix` | fix, bug, error, broken, crash, fail, wrong, incorrect, null |
+| `feature` | add, create, implement, build, new, introduce, support |
+| `refactor` | refactor, clean, restructure, reorganize, simplify, extract |
+| `migration` | migrate, upgrade, convert, switch, replace |
+| `question` | how, what, where, why, explain, understand, describe |
+| `debug` | debug, trace, investigate, log, profile |
+| `architecture` | architect, design, structure, pattern, modularize |
+| `general` | (fallback when no patterns match) |
 
-Also detects: action (fix/add/remove/change/understand), scope (single_function/module/cross_cutting), confidence (0-1).
+> **Note:** `review` and `deploy` exist only as workflow templates (step-by-step prompts), not as classifiable task types.
+
+Also detects: action (fix/add/remove/change/understand/investigate), scope (single_function/module/cross_cutting/architecture), confidence (0-1).
 
 ## Task Sizing
 

@@ -82,12 +82,28 @@ def learn_from_changes(
         return stats
     stats["files_changed"] = len(changed_files)
 
-    # Step 2: Map changed files to graph nodes (functions/classes that changed)
+    # Step 2: Map changed LINES to exact FUNCTIONS (not just files)
+    diff_ranges = _get_diff_ranges(repo_path, since)
     changed_nodes = []
     affected_nodes = []
-    for f in changed_files:
-        nodes = graph.get_nodes_by_file(f)
-        changed_nodes.extend(nodes)
+
+    if diff_ranges:
+        # Precise: match diff line ranges → function line ranges
+        for file_path, ranges in diff_ranges.items():
+            all_nodes = graph.get_nodes_by_file(file_path)
+            for node in all_nodes:
+                if node.line_start is None or node.line_end is None:
+                    continue
+                # Overlap check: node overlaps with any changed range
+                for change_start, change_end in ranges:
+                    if node.line_start <= change_end and node.line_end >= change_start:
+                        changed_nodes.append(node)
+                        break
+    else:
+        # Fallback: file-level (if diff parsing fails)
+        for f in changed_files:
+            nodes = graph.get_nodes_by_file(f)
+            changed_nodes.extend(nodes)
 
     # Get blast radius — who calls the changed functions?
     if changed_nodes:
@@ -213,6 +229,44 @@ def learn_from_changes(
         stats["functions_affected"], stats["documents_stored"],
     )
     return stats
+
+
+def _get_diff_ranges(repo_path: Path, since: str) -> dict[str, list[tuple[int, int]]]:
+    """Parse git diff for exact line ranges per file (CRG pattern).
+
+    Returns: {file_path: [(start_line, end_line), ...]}
+    """
+    import re
+    try:
+        result = subprocess.run(
+            ["git", "diff", "--unified=0", since],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            return {}
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return {}
+
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    current_file = None
+
+    for line in result.stdout.split("\n"):
+        # File header: +++ b/locapb/graph/parser.py
+        if line.startswith("+++ b/"):
+            current_file = line[6:]
+        # Hunk header: @@ -42,3 +42,5 @@
+        elif line.startswith("@@") and current_file:
+            match = re.search(r"\+(\d+)(?:,(\d+))?", line)
+            if match:
+                start = int(match.group(1))
+                count = int(match.group(2)) if match.group(2) else 1
+                end = start + max(count - 1, 0)
+                ranges.setdefault(current_file, []).append((start, end))
+
+    return ranges
 
 
 def _get_changed_files(repo_path: Path, since: str) -> list[str]:

@@ -665,6 +665,16 @@ def _extract_calls(
                     kind="CALLS",
                     line=line,
                 ))
+                # Side-effect detection: classify what this call DOES
+                call_lower = call_name.lower()
+                side_effect = _detect_side_effect(call_lower)
+                if side_effect:
+                    result.edges.append(ParsedEdge(
+                        source=parent_qname,
+                        target=call_name,
+                        kind=side_effect,
+                        line=line,
+                    ))
 
     for child in node.children:
         # Don't recurse into nested function/class definitions (they have their own scope)
@@ -686,6 +696,24 @@ def _resolve_call_name(node: tree_sitter.Node) -> str:
             attr_name = _node_text(attr)
             return f"{obj_name}.{attr_name}"
     return _node_text(node)
+
+
+# Side-effect markers for classifying what a call DOES (not just what it calls)
+_SIDE_EFFECT_MARKERS = {
+    "WRITES_DB": ["session.commit", "session.add", ".save(", ".create(", "insert", ".execute(", ".commit("],
+    "CALLS_EXTERNAL": ["requests.", "httpx.", "aiohttp.", "fetch(", "urllib.", "http.client"],
+    "RAISES": ["raise ", "throw "],
+    "EMITS_EVENT": ["emit(", "publish(", "send_event(", "dispatch(", "notify("],
+    "WRITES_FILE": [".write(", ".write_text(", ".write_bytes(", "open("],
+}
+
+
+def _detect_side_effect(call_name_lower: str) -> str | None:
+    """Detect if a call has a side effect based on its name."""
+    for effect_kind, markers in _SIDE_EFFECT_MARKERS.items():
+        if any(marker in call_name_lower for marker in markers):
+            return effect_kind
+    return None
 
 
 def _detect_test_target(

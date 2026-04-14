@@ -1,6 +1,6 @@
 # Integration Guide
 
-## MCP Tools (30)
+## MCP Tools (34)
 
 ### Primary (call `locapb_analyze` first)
 
@@ -61,6 +61,15 @@
 | `locapb_update` | — | Incremental update |
 | `locapb_snapshot` | `label?` | Save context snapshot |
 | `locapb_config` | `key?`, `value?` | View/update config |
+
+### Skills Control (4)
+
+| Tool | Input | Returns |
+|------|-------|---------|
+| `locapb_uskill_list` | `language?` | Installed user skills (filter by language) |
+| `locapb_uskill_read` | `name`, `ref?` | SKILL.md content or a reference file |
+| `locapb_uskill_refs` | `name` | Available reference files for a skill |
+| `locapb_uskill_search` | `query` | Search installed skills by keyword |
 
 ## Agent Setup
 
@@ -157,3 +166,42 @@ api_key_env = "OPENROUTER_API_KEY"
 | PreToolUse (Read/Edit/Grep) | Before file access | Inject graph context (callers, risk, tests) |
 | PostToolUse (Bash) | After git commit/merge | Trigger incremental learning |
 | Stop | Session ends | Full `learn_from_changes` pipeline |
+
+## CLI Reference
+
+### Core Commands
+
+| Command | Description |
+|---------|------------|
+| `locapb init` | Initialize workspace (detects git root, creates data dirs) |
+| `locapb build` | Full build: parse → resolve → communities → risk → flows → skills |
+| `locapb update` | Incremental: re-parse only changed files (via git diff) |
+| `locapb learn` | Session learning: git diff → graph map → AI summary → memory |
+| `locapb serve` | Start MCP server (stdio transport) |
+| `locapb status` | Workspace health: graph stats, memory stats, plans |
+| `locapb watch` | Watch for file changes, auto-update graph |
+| `locapb graph` | Generate interactive HTML graph visualization |
+| `locapb gain` | Token savings dashboard (estimated savings per prompt) |
+| `locapb hook-context` | Internal: handle pre/post/stop events from AI agent hooks |
+
+### Hooks Subcommands
+
+| Command | Description |
+|---------|------------|
+| `locapb hooks install` | Install hooks for Claude Code (PreToolUse/PostToolUse/Stop + MCP) |
+| `locapb hooks codex` | Install for Codex (.codex/config.toml + AGENTS.md) |
+| `locapb hooks cursor` | Install for Cursor (.cursor/mcp.json + .cursorrules) |
+| `locapb hooks show-config` | Print MCP config JSON for any agent |
+
+### Skills Subcommands
+
+| Command | Description |
+|---------|------------|
+| `locapb skills sync` | Clone/update claude-skills repo + auto-index |
+| `locapb skills suggest` | Match project against 195 skills (keyword or `--use-llm`) |
+| `locapb skills install <source>` | Install from GitHub repo or local path (`-l` for language) |
+| `locapb skills remove <name>` | Uninstall a skill |
+| `locapb skills list` | List installed skills (filter with `-l language`) |
+| `locapb skills read <name>` | Read SKILL.md (or `--ref <name>` for a reference file) |
+| `locapb skills refs <name>` | List available reference files |
+| `locapb skills update [name]` | Update one or all skills from source (git pull) |

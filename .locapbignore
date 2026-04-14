@@ -1,0 +1,15 @@
+# Only parse locapb/ and tests/ — exclude all reference repos
+graphify
+code-review-graph
+another-archiectures
+worked
+.locapb
+rtk
+mempalace
+llm-wiki
+docs
+scripts
+*.min.js
+*.min.css
+*.map
+*.lock

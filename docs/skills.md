@@ -67,3 +67,38 @@ locapb skills suggest --use-llm  # LLM-enhanced matching
 ```
 
 Matching uses: language overlap, framework detection, keyword scoring from function names. Optional Ollama LLM re-ranking.
+
+## User Skills Registry
+
+Per-workspace skill management in `skills_control/registry.py` (344 lines). Skills are self-contained folders:
+
+```
+skill-name/
+  SKILL.md          — main instruction file (YAML frontmatter + markdown)
+  references/       — topic-specific knowledge files (loaded on demand)
+  scripts/          — optional helper scripts
+  assets/           — optional templates/data
+```
+
+### Sources
+
+| Source | Install command |
+|--------|---------------|
+| GitHub | `locapb skills install github:owner/repo/subdir` |
+| Local | `locapb skills install local:/path/to/skill` |
+| Catalog | `locapb skills install catalog:skill-name` |
+
+### MCP Tools
+
+4 tools for runtime skill access:
+
+| Tool | What it does |
+|------|-------------|
+| `locapb_uskill_list` | List installed skills, filter by language |
+| `locapb_uskill_read` | Read SKILL.md or a specific reference file |
+| `locapb_uskill_refs` | List available reference files for a skill |
+| `locapb_uskill_search` | Search across installed skills by keyword |
+
+### Storage
+
+Skills are stored in `~/.locapb/workspaces/<hash>/user-skills/` with a `skills-registry.json` index. GitHub-sourced skills support `update_all()` for batch git pull.

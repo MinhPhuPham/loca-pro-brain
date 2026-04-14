@@ -14,16 +14,19 @@ Persistent workspace memory that learns from every session. The most important f
 │  L1 — ACTIVE DECISIONS              ~200 tokens   │
 │  Always loaded. Top decisions ranked by:          │
 │    importance × 0.7 + recency × 0.3              │
-│  Hard-capped: 15 items, 3200 chars.              │
+│  Hard-capped: 15 items, 3200 chars (~800 max).   │
 ├──────────────────────────────────────────────────┤
 │  L2 — TASK-RELEVANT RECALL          ~300 tokens   │
-│  Per-prompt. Semantic search filtered by          │
-│  Wing + Room (+34pp recall vs unfiltered).        │
-│  Includes: relevant patterns + recent history.    │
+│  Per-prompt. Graph-expanded keywords:             │
+│  Callees of target functions added to search.     │
+│  Wing + Room filter (+34pp recall).               │
+│  Fallback: wing-only if room returns nothing.     │
+│  Includes: patterns + recent history.             │
 ├──────────────────────────────────────────────────┤
 │  L3 — DEEP SEARCH                   unlimited     │
 │  On-demand via locapb_memory_search tool.         │
-│  Full FTS5 + vector search, no room filter.       │
+│  RRF fusion: FTS5 + vector merged by reciprocal  │
+│  rank (k=60). Single ranked result list.          │
 └──────────────────────────────────────────────────┘
 
 Wake-up cost: L0 + L1 = ~280 tokens. Leaves 95%+ of context free.

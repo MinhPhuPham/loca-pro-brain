@@ -37,7 +37,7 @@ class LocapbServer:
         self.graph = GraphStore(workspace.graph_db_path)
         self.memory = MemoryStore(workspace.memory_db_path)
         self.vectors = create_vector_backend(workspace.workspace_dir)
-        self.memory_stack = MemoryStack(self.memory, self.vectors, workspace.workspace_dir)
+        self.memory_stack = MemoryStack(self.memory, self.vectors, workspace.workspace_dir, graph=self.graph)
         self.provider = create_provider(self.config.data)
         self.brain = BrainRouter(
             graph=self.graph,

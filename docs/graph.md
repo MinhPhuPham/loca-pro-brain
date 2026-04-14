@@ -24,7 +24,9 @@ Each node stores: qualified_name, line range, params, return type, modifiers, co
 
 ## Edges
 
-7 kinds with weights for community detection:
+12 kinds total — 7 structural (with weights for community detection) + 5 side-effect:
+
+**Structural edges** (used in BFS and clustering):
 
 | Edge | Weight | Example |
 |------|--------|---------|
@@ -35,6 +37,18 @@ Each node stores: qualified_name, line range, params, return type, modifiers, co
 | `IMPORTS_FROM` | 0.5 | `from utils import validate` |
 | `TESTED_BY` | 0.4 | `test_payment` tests `processPayment` |
 | `CONTAINS` | 0.3 | file contains class contains method |
+
+**Side-effect edges** (answer "what does this function DO?"):
+
+| Edge | Detected by | Example |
+|------|------------|---------|
+| `WRITES_DB` | `session.commit`, `.save()`, `.execute()` | `processPayment` writes DB via `session.commit` |
+| `CALLS_EXTERNAL` | `httpx.`, `requests.`, `fetch(` | `_try_ollama` calls external via `httpx.AsyncClient` |
+| `RAISES` | `raise ` | `validate` raises `ValueError` |
+| `EMITS_EVENT` | `emit(`, `publish(`, `dispatch(` | `process` emits `payment.completed` |
+| `WRITES_FILE` | `.write(`, `open(` | `export` writes file via `path.write_text` |
+
+Side-effect edges are NOT used in BFS or clustering — they're informational, answering "what side effects does this function have?" Measured: 123 side-effect edges (116 WRITES_DB + 7 CALLS_EXTERNAL).
 
 ## Cross-File Call Resolver
 
@@ -101,6 +115,20 @@ Criticality = file_spread × 0.3 + risk × 0.4 + untested_ratio × 0.3
 
 Top-N most-connected entities (excluding File nodes and CONTAINS-only stubs). Seeds for ARCHITECTURE.md generation.
 
+## Interactive Graph Visualization
+
+`locapb visualize` generates an interactive HTML visualization using vis.js:
+
+- **Force-directed layout** with ForceAtlas2 physics (stabilizes then freezes)
+- **Node shape by kind**: dot (Function), diamond (Class), triangle (Test), star (Type)
+- **Node size by degree**: highly connected entities appear larger
+- **Color by community**: each cluster has a distinct color from a 15-color palette
+- **Edge styling**: solid = EXTRACTED, dashed = INFERRED/AMBIGUOUS
+- **Sidebar**: search box, node info panel (risk badge, callers/callees), community legend with toggle filter
+- **Max nodes**: 5,000 (performance cap)
+
+Generated via `locapb/graph/export_html.py` (331 lines).
+
 ## Languages
 
 | Phase | Languages |
@@ -109,3 +137,5 @@ Top-N most-connected entities (excluding File nodes and CONTAINS-only stubs). Se
 | Extended | Go, Rust, Java, C#, Ruby, PHP, Swift, Kotlin |
 
 Each language has a `LanguageConfig` in `graph/languages/`. The parser dispatches on file extension.
+
+Core languages (Python, TypeScript, JavaScript) are always registered. Extended languages are auto-registered via try/except — if the Tree-sitter grammar is not installed, they are silently skipped.

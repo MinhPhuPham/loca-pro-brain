@@ -55,10 +55,11 @@ class MemoryStack:
     L3: Deep Search (unlimited) — On-demand via locapb_memory_search tool
     """
 
-    def __init__(self, memory: MemoryStore, vectors: VectorBackend, workspace_path: Path):
+    def __init__(self, memory: MemoryStore, vectors: VectorBackend, workspace_path: Path, graph=None):
         self.memory = memory
         self.vectors = vectors
         self.identity_path = workspace_path / "identity.md"
+        self._graph = graph  # Optional: enables graph-expanded L2 search
 
     def get_l0(self) -> str:
         """L0: Workspace Identity + Memory Protocol (~80 tokens). ALWAYS loaded.
@@ -119,10 +120,18 @@ class MemoryStack:
         """L2: Task-Relevant Recall (~300 tokens). Loaded per-prompt based on intent.
 
         Combines: semantic search results + relevant patterns + recent history.
-        F1: Uses wing/room hierarchical filters for +34pp retrieval accuracy
-        (MemPalace §3 benchmark: 60.9% unfiltered → 94.8% with workspace+topic).
+        Graph-expanded: uses callees of target functions to expand search keywords.
         """
         sections: list[str] = []
+
+        # Graph expansion: add callee names to keywords (mempalace bridge pattern)
+        if self._graph and targets and keywords:
+            expanded = set(keywords)
+            for target in targets[:3]:
+                callees = self._graph.get_callees(target)
+                for callee in callees[:5]:
+                    expanded.add(callee.name.lower())
+            keywords = list(expanded)
 
         # Semantic search on intent keywords with hierarchical filtering
         if keywords:
@@ -178,24 +187,41 @@ class MemoryStack:
     def get_l3(self, query: str) -> str:
         """L3: Deep Search (on-demand). Called only via locapb_memory_search tool.
 
-        Full semantic search without community scoping.
+        Uses Reciprocal Rank Fusion (RRF) to merge FTS5 + vector results
+        into a single ranked list (CRG pattern). k=60 is standard.
         """
-        results = self.vectors.search(query=query, top_k=10)
+        vec_results = self.vectors.search(query=query, top_k=10)
         fts_results = self.memory.search_fts(query, limit=10)
 
-        sections = ["## Deep Search Results"]
+        # RRF: score(doc) = sum(1/(k + rank_i)) for each source
+        k = 60
+        rrf_scores: dict[str, float] = {}
+        rrf_docs: dict[str, str] = {}
+        rrf_types: dict[str, str] = {}
 
-        # Vector results
-        seen_ids: set[str] = set()
-        for r in results:
-            sections.append(f"- [{r.metadata.get('type', '?')}] {r.document}")
-            seen_ids.add(r.id)
+        for rank, r in enumerate(vec_results):
+            rrf_scores[r.id] = rrf_scores.get(r.id, 0) + 1.0 / (k + rank)
+            rrf_docs[r.id] = r.document
+            rrf_types[r.id] = r.metadata.get("type", "?")
 
-        # FTS results (deduplicated)
-        for r in fts_results:
+        for rank, r in enumerate(fts_results):
             fts_id = f"{r['type']}_{r['id']}"
-            if fts_id not in seen_ids:
-                sections.append(f"- [{r['type']}] {r['text']}")
+            rrf_scores[fts_id] = rrf_scores.get(fts_id, 0) + 1.0 / (k + rank)
+            rrf_docs[fts_id] = r["text"]
+            rrf_types[fts_id] = r["type"]
+
+        # Sort by RRF score descending
+        ranked = sorted(rrf_scores.items(), key=lambda x: -x[1])
+
+        sections = ["## Deep Search Results"]
+        seen_text: set[str] = set()
+        for doc_id, score in ranked[:15]:
+            text = rrf_docs.get(doc_id, "")
+            if text in seen_text:
+                continue
+            seen_text.add(text)
+            dtype = rrf_types.get(doc_id, "?")
+            sections.append(f"- [{dtype}] {text}")
 
         return "\n".join(sections)
 
