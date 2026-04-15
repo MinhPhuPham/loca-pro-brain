@@ -14,6 +14,48 @@ from locapb.graph.store import GraphStore
 
 logger = logging.getLogger(__name__)
 
+SKIP_NAMES = {"__init__", "close", "get", "set", "main", "run", "test", "setup", "to_dict", "from_dict"}
+
+
+def _name_community(graph: GraphStore, member_qnames: list[str]) -> str:
+    """Name a community from its dominant directory + top function name.
+
+    'cluster_7' → 'graph/resolver' or 'memory/learning'
+    """
+    from collections import Counter
+
+    dirs = Counter()
+    func_names = []
+    for qn in member_qnames:
+        node = graph.get_node(qn)
+        if not node:
+            continue
+        # Count directory
+        parts = Path(node.file_path).parts
+        if len(parts) >= 2:
+            dirs[parts[0] + "/" + Path(node.file_path).stem] += 1
+        elif len(parts) == 1:
+            dirs[Path(node.file_path).stem] += 1
+        # Collect function names (skip common ones)
+        if node.kind == "Function" and node.name not in SKIP_NAMES:
+            func_names.append(node.name)
+
+    if dirs:
+        top_dir = dirs.most_common(1)[0][0]
+    else:
+        top_dir = "unknown"
+
+    # Use directory path if it's descriptive enough
+    # e.g., "locapb/graph/resolver" → "graph/resolver"
+    # Remove common prefixes
+    name = top_dir
+    for prefix in ("locapb/", "src/", "lib/", "app/"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+
+    return name
+
+
 # F4: CRG §4.6 — tuned edge weights for Leiden clustering
 EDGE_WEIGHTS = {
     "CALLS": 1.0,
@@ -159,13 +201,14 @@ def _detect_communities_leiden(graph: GraphStore) -> int:
             (comm_id + 1, node_names[i]),
         )
 
-    # Update community stats
+    # Update community stats with meaningful names
     for cid in range(num_communities):
         members = [node_names[i] for i, c in enumerate(membership.membership) if c == cid]
+        comm_name = _name_community(graph, members)
         graph.upsert_community(
             community_id=cid + 1,
-            name=f"cluster_{cid}",
-            label=f"Leiden cluster {cid} ({len(members)} nodes)",
+            name=comm_name,
+            label=f"{comm_name} ({len(members)} nodes)",
             cohesion=membership.modularity if hasattr(membership, 'modularity') else 0.0,
         )
 

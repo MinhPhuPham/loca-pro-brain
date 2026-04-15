@@ -145,6 +145,24 @@ def build(path: str, force: bool) -> None:
         click.echo(f"    - {fname}")
     click.echo(f"  Graph HTML: {html_path}")
 
+    # Ingest project docs + commit messages into memory
+    click.echo()
+    click.echo("Ingesting project knowledge...")
+    from locapb.memory.vectors import create_vector_backend
+    vectors = create_vector_backend(workspace.workspace_dir)
+
+    from locapb.memory.learning import learn_from_docs, learn_from_commits, reconcile_knowledge
+    doc_stats = learn_from_docs(workspace.repo_path, memory, vectors)
+    click.echo(f"  Docs: {doc_stats['files_scanned']} files → {doc_stats['sections_stored']} sections, {doc_stats['facts_extracted']} facts")
+
+    commit_stats = learn_from_commits(workspace.repo_path, memory, vectors)
+    click.echo(f"  Commits: {commit_stats['commits_processed']} → {commit_stats['decisions_extracted']} decisions, {commit_stats['facts_extracted']} facts")
+
+    # Reconcile: invalidate stale knowledge
+    recon_stats = reconcile_knowledge(graph, memory)
+    if any(v > 0 for v in recon_stats.values()):
+        click.echo(f"  Reconciled: {recon_stats['facts_invalidated']} stale facts, {recon_stats['decisions_archived']} stale decisions")
+
     memory.close()
     graph.close()
 
@@ -196,6 +214,9 @@ def learn(path: str, since: str, use_llm: bool) -> None:
     vectors = create_vector_backend(workspace.workspace_dir)
 
     provider = create_provider(config.data) if use_llm else None
+
+    from locapb.core.security import sanitize_git_ref
+    since = sanitize_git_ref(since)
 
     click.echo(f"Learning from changes (since {since})...")
     stats = learn_from_changes(

@@ -1,151 +1,292 @@
 # Memory Palace (Layer 2)
 
-Persistent workspace memory that learns from every session. The most important feature — makes next session start with context instead of re-reading code.
+## Overview
+
+Persistent memory that learns from 6 knowledge sources. Graph-connected for topology-aware retrieval. Auto-invalidates stale knowledge when code changes.
+
+**6 files, 2,609 lines**
+
+```
+locapb/memory/
+├── store.py        # 1,022 lines — SQLite: documents, decisions, facts, patterns, wiki, plans
+├── layers.py       #   253 lines — 4-layer stack (L0-L3), graph-expanded L2, RRF deep search
+├── learning.py     #   387 lines — Session learning: git diff → graph map → AI summary → memory
+├── extractor.py    #   311 lines — Rule-based: 9 decision signals, 5 entity patterns
+├── hierarchy.py    #   186 lines — Wing/Room/Hall assignment, importance scoring, dedup
+└── vectors.py      #   212 lines — VectorBackend protocol: FTS5 default, ChromaDB optional
+```
 
 ## 4-Layer Memory Stack
 
 ```
-┌──────────────────────────────────────────────────┐
-│  L0 — IDENTITY + PROTOCOL          ~80 tokens    │
-│  Always loaded. Project name, stack, team.        │
-│  Includes Memory Protocol (teaches LLM how to    │
-│  use memory tools).                               │
-├──────────────────────────────────────────────────┤
-│  L1 — ACTIVE DECISIONS              ~200 tokens   │
-│  Always loaded. Top decisions ranked by:          │
-│    importance × 0.7 + recency × 0.3              │
-│  Hard-capped: 15 items, 3200 chars (~800 max).   │
-├──────────────────────────────────────────────────┤
-│  L2 — TASK-RELEVANT RECALL          ~300 tokens   │
-│  Per-prompt. Graph-expanded keywords:             │
-│  Callees of target functions added to search.     │
-│  Wing + Room filter (+34pp recall).               │
-│  Fallback: wing-only if room returns nothing.     │
-│  Includes: patterns + recent history.             │
-├──────────────────────────────────────────────────┤
-│  L3 — DEEP SEARCH                   unlimited     │
-│  On-demand via locapb_memory_search tool.         │
-│  RRF fusion: FTS5 + vector merged by reciprocal  │
-│  rank (k=60). Single ranked result list.          │
-└──────────────────────────────────────────────────┘
-
-Wake-up cost: L0 + L1 = ~280 tokens. Leaves 95%+ of context free.
+┌─────────────────────────────────────────────────────────────┐
+│  L0: Workspace Identity (~80 tokens)  — ALWAYS loaded       │
+│  "Python 3.11 | FastAPI | 3-layer | 42 functions"          │
+│  Source: identity.md file                                    │
+├─────────────────────────────────────────────────────────────┤
+│  L1: Active Decisions (~200 tokens) — ALWAYS loaded          │
+│  Top decisions by importance × 0.7 + recency × 0.3         │
+│  Filtered by intent.decision_categories()                    │
+│  Cap: 10 items, 800 characters max                          │
+├─────────────────────────────────────────────────────────────┤
+│  L2: Task-Relevant Recall (~300 tokens) — Per-prompt         │
+│  Graph-expanded keyword search + patterns + recent history  │
+│  Filtered by Wing/Room (MemPalace pattern, +34pp recall)    │
+├─────────────────────────────────────────────────────────────┤
+│  L3: Deep Search (unlimited) — On-demand via MCP tool       │
+│  RRF (Reciprocal Rank Fusion) merging FTS5 + vector results│
+│  k=60, returns top 15 after dedup                           │
+└─────────────────────────────────────────────────────────────┘
 ```
 
-## Wing/Room/Hall Hierarchy
+### L0: Workspace Identity
 
-Every memory item gets hierarchical metadata for scoped retrieval:
-
-```
-Wing  →  namespace:    "workspace" | "person_alice"
-  └─ Hall  →  type:    "decisions" | "facts" | "patterns" | "history"
-       └─ Room  →  topic: "payments" | "auth" | "database" | "deploy"
-```
-
-Room inference is automatic from content keywords:
-
-| Room | Trigger keywords |
-|------|-----------------|
-| `auth` | auth, login, session, token, permission, oauth |
-| `payments` | payment, charge, refund, billing, stripe |
-| `database` | database, sql, migration, schema, query |
-| `api` | api, endpoint, route, handler, request |
-| `testing` | test, mock, fixture, assert, coverage |
-| `deploy` | deploy, ci, cd, pipeline, docker |
-| `error-handling` | error, exception, catch, throw, retry |
-
-**Retrieval improvement** (from MemPalace benchmarks):
-- Unfiltered: 60.9% recall
-- Wing only: 73.1% (+12pp)
-- Wing + Room: **94.8% (+34pp)**
-
-## Importance Scoring
-
-L1 decisions are ranked by: `importance × 0.7 + recency × 0.3`
-
-| Item type | Base importance |
-|-----------|----------------|
-| Architecture decision | 0.86 |
-| Convention decision | 0.72 |
-| Fact | 0.50 |
-| Pattern | 0.42 |
-
-High-importance items persist even when old. Low-importance items fade naturally.
-
-## Session Learning Loop
-
-The critical path. After code changes:
+Auto-loaded from `identity.md` in workspace directory:
 
 ```
-git diff → changed files (17)
-    │
-    ▼
-Graph lookup → changed functions (197) → BFS → affected functions (97)
-    │
-    ▼
-Local AI (Ollama, optional) → business impact summary
-    │
-    ▼
-Memory writes:
-  ├── 1 session document (summary)
-  ├── 10 "was_modified_in" facts (capped, top by risk)
-  ├── 15 "affected_by_change_to" facts (capped, top-5 × top-3)
-  └── Graph: incremental re-parse + re-resolve
+Memory Protocol:
+• store_decision(topic, decision, rationale) — when any design choice is made
+• store_fact(subject, predicate, object) — when you learn an objective fact
+• After completing a task, call locapb_feedback(outcome)
 ```
 
-**Fact pruning:** `affected_by_change_to` facts auto-expire after 30 days. Each session stores max 25 facts (not N×M explosion).
+### L1: Active Decisions
 
-## Temporal Knowledge Graph
+Top decisions sorted by `importance × 0.7 + recency × 0.3`. Filtered by intent category mapping:
 
-Facts have validity windows:
+| Intent | Decision Categories Loaded |
+|--------|---------------------------|
+| bug_fix | convention, architecture |
+| feature | architecture, convention, tool |
+| refactor | architecture, convention |
+| migration | architecture, tool |
+| debug | convention, tool |
+| question / general | ALL categories |
+
+### L2: Task-Relevant Recall (Graph-Expanded)
+
+The key bridge between graph and memory. When targets are provided:
 
 ```python
-memory.store_fact("auth", "uses", "session cookies")
-memory.store_fact_with_invalidation("auth", "uses", "JWT tokens")
-# → old fact auto-invalidated, new fact is current
+# Graph expansion (MemPalace closet-boost pattern):
+# If the user asks about "processPayment", L2 also searches for
+# "stripe", "charge", "PaymentError" because the graph knows they're connected.
 
-memory.query_facts_as_of("auth", as_of="2026-03-20")
-# → returns what was true on March 20
-
-memory.get_fact_timeline("auth")
-# → [("session cookies", ended), ("JWT tokens", current)]
+if self._graph and targets and keywords:
+    expanded = set(keywords)
+    for target in targets[:3]:
+        callees = self._graph.get_callees(target)
+        for callee in callees[:5]:
+            expanded.add(callee.name.lower())
+    keywords = list(expanded)
 ```
 
-## Documents (Palace Drawers)
+Then searches with hierarchical Wing/Room filtering. Falls back to broader search if room-scoped returns empty.
 
-Verbatim content stored with Wing/Room/Hall metadata:
+**L2 combines 3 sources:**
+1. **Semantic search** — FTS5/vector on expanded keywords, filtered by wing/room
+2. **Patterns** — Success patterns for this task_type (effectiveness ≥ 0.5)
+3. **Recent history** — Last 3 prompts about the same targets
+
+### L3: Deep Search (RRF)
+
+On-demand via `locapb_memory_search`. Uses Reciprocal Rank Fusion:
+
+```
+score(doc) = Σ 1/(k + rank_i)   for each source (FTS5, vector)
+```
+
+With k=60 (standard RRF constant), returns top 15 after dedup.
+
+## Schema (memory.db)
+
+### Core Tables
+
+```sql
+documents:    id, content, wing, room, hall, source, importance, filed_at, source_file
+decisions:    id, topic, category, decision, rationale, status, confidence,
+              importance, source_doc, timestamp
+facts:        id, subject, predicate, object, valid_from, valid_to,
+              confidence, source_doc
+patterns:     id, task_type, pattern, wing, room, hit_count, effectiveness
+entities:     id, name, kind, code, properties, first_seen, last_seen
+```
+
+### Session Tables
+
+```sql
+prompts:      id, session_id, task_type, user_input, intent_json,
+              files_touched, nodes_involved, outcome, outcome_note,
+              tokens_used, plan_id, timestamp
+plans:        id, title, task_type, size, status, steps_json,
+              total_steps, current_step, timestamp
+```
+
+### Wiki & Metadata
+
+```sql
+wiki_pages:        slug, namespace, title, content, sources, last_updated, freshness
+context_snapshots: id, timestamp, label, data_json, tokens
+skill_meta:        file_path, generated_at, trigger, content_hash
+```
+
+### FTS5 Indexes
+
+4 FTS5 virtual tables for fast text search:
+- `decisions_fts` on topic, decision, rationale
+- `facts_fts` on subject, predicate, object
+- `documents_fts` on content, wing, room, hall
+- `wiki_pages_fts` on title, content, namespace
+
+## Wing/Room/Hall Hierarchy (`hierarchy.py`)
+
+### Concept (from MemPalace)
+
+```
+Wing = project scope          "workspace" | "team" | "global"
+Room = topic area             "auth" | "database" | "testing" | "api" | "deployment"...
+Hall = content type           "decisions" | "facts" | "patterns" | "context"
+```
+
+### Room Inference (11 keyword sets)
 
 ```python
-memory.store_document(
-    content="auth migration: switched from cookies to JWT",
-    wing="workspace", room="auth", hall="history",
-    importance=0.8
-)
-
-# Hierarchical retrieval (+34pp recall)
-memory.get_documents(wing="workspace", room="auth")
-memory.search_documents("JWT", wing="workspace")
+ROOM_KEYWORDS = {
+    "auth":        {"auth", "login", "password", "token", "session", "permission"},
+    "database":    {"database", "sql", "migration", "schema", "query", "model"},
+    "testing":     {"test", "mock", "fixture", "coverage", "assert", "pytest"},
+    "api":         {"api", "endpoint", "route", "request", "response", "middleware"},
+    "deployment":  {"deploy", "docker", "ci", "cd", "pipeline", "env", "config"},
+    "performance": {"performance", "cache", "optimize", "latency", "memory", "speed"},
+    "security":    {"security", "encrypt", "vulnerability", "sanitize", "cors"},
+    "frontend":    {"component", "react", "vue", "css", "render", "dom", "template"},
+    "billing":     {"payment", "stripe", "billing", "subscription", "charge"},
+    "infra":       {"aws", "gcp", "terraform", "kubernetes", "docker", "nginx"},
+    "data":        {"etl", "pipeline", "transform", "analytics", "report", "export"},
+}
 ```
 
-## Auto-Extraction
-
-After every `analyze()` call, post-prompt learning extracts from natural language:
-
-| Signal | Confidence | Example |
-|--------|-----------|---------|
-| "decided to" / "chose" / "opted" | 0.9 | "We decided to use guard clauses" |
-| "always" / "never" / "must" | 0.85 | "Always use Result<T> pattern" |
-| "from now on" | 0.9 | "From now on use snake_case" |
-| "convention is" / "standard is" | 0.8 | "Convention is integer cents" |
-
-Duplicate detection: >90% similar content in same Wing/Room is skipped.
-
-## Wiki Pages
-
-Schema-ready for session wiki synthesis:
+### Importance Scoring
 
 ```python
-memory.upsert_wiki_page("auth-guide", "concepts", "Auth Guide", content)
-memory.search_wiki("JWT")  # FTS5 search
-# Freshness: green (≤14d), yellow (≤60d), red (>60d)
+importance = base_importance × 0.7 + recency × 0.3
+
+base_importance = keyword_match_density × confidence
+recency = max(0, 1 - days_old / 180)  # decays over 6 months
 ```
+
+### Freshness Badge
+
+| Badge | Meaning | Age |
+|-------|---------|-----|
+| 🟢 fresh | Recently updated | < 14 days |
+| 🟡 aging | Getting stale | 14-60 days |
+| 🔴 stale | Likely outdated | > 60 days |
+
+### Duplicate Detection
+
+Before storing a new document, checks similarity against existing docs in the same room:
+- Threshold: 0.9 (embedding cosine similarity)
+- If duplicate found, update existing instead of creating new
+
+## Learning Pipeline (`learning.py`)
+
+### Session Learning Flow
+
+```
+locapb learn (or PostToolUse hook on git commit)
+    │
+    ▼
+1. git diff HEAD~1 --unified=3
+    │
+    ▼
+2. Parse hunks → line ranges per file
+    │
+    ▼
+3. Map changed lines → graph nodes (functions/classes)
+    │   Query: SELECT * FROM nodes WHERE file_path=? AND line_start<=? AND line_end>=?
+    │
+    ▼
+4. BFS blast radius (2-hop) on changed nodes
+    │   → Find all affected callers/callees
+    │
+    ▼
+5. AI summary (via LLM provider):
+    │   Prompt: "Summarize what changed and why"
+    │   → If no LLM: rule-based summary from diff context
+    │
+    ▼
+6. Extract decisions + entities + facts
+    │   Rule-based (extractor.py): 9 decision patterns + 5 entity patterns
+    │
+    ▼
+7. Store in memory.db:
+    ├── Document (with Wing/Room/Hall classification)
+    ├── Decisions (with category, confidence, importance)
+    ├── Facts (affected_by triples, with valid_from)
+    └── Patterns (reinforced/weakened based on outcome)
+```
+
+### Auto-Fact Pruning
+
+Facts with predicate `"affected_by"` older than 30 days are automatically expired (valid_to set). This prevents unbounded fact growth.
+
+### Pattern Tracking
+
+| Outcome | Effect |
+|---------|--------|
+| `success` | effectiveness += 0.1, hit_count += 1 |
+| `partial` | hit_count += 1 (no effectiveness change) |
+| `failed` | effectiveness -= 0.15, hit_count += 1 |
+
+Patterns below 0.3 effectiveness are no longer surfaced in L2.
+
+## Decision Extraction (`extractor.py`)
+
+### 9 Decision Signal Patterns
+
+```python
+DECISION_MARKERS = [
+    (r"\buse[d]?\s+(\S+)\s+(?:for|instead|as)", "tool"),
+    (r"\bchoose\s+(\S+)\s+over", "architecture"),
+    (r"\bswitch(?:ed|ing)?\s+(?:from|to)\s+(\S+)", "migration"),
+    (r"\bnaming\s+convention", "convention"),
+    (r"\bfollow\s+(\S+)\s+pattern", "convention"),
+    (r"\bhandle\s+(\S+)\s+error", "convention"),
+    (r"\bconfigur(?:e|ed|ing)\s+(\S+)", "tool"),
+    (r"\bset(?:ting)?\s+up\s+(\S+)", "tool"),
+    (r"\brefactor(?:ed|ing)?\s+(\S+)", "architecture"),
+]
+```
+
+### 5 Entity Patterns
+
+```python
+ENTITY_PATTERNS = [
+    (r"\b([\w-]+)\s+(?:service|api|library|framework|database)\b", "service"),
+    (r"\b([\w-]+)\s+(?:function|method|class|module)\b", "code"),
+    (r"\b([\w-]+)\s+(?:team|person|engineer)\b", "person"),
+    (r"\b([\w-]+\.[\w-]+)\b", "module"),     # dotted paths
+    (r"\bhttps?://\S+", "url"),
+]
+```
+
+## Vector Search (`vectors.py`)
+
+### VectorBackend Protocol
+
+```python
+class VectorBackend(Protocol):
+    def add(self, documents: list[str], metadatas: list[dict], ids: list[str]) -> None: ...
+    def search(self, query: str, filters: dict, top_k: int) -> list[SearchResult]: ...
+    def delete(self, ids: list[str]) -> None: ...
+```
+
+### Implementations
+
+| Backend | When Used | Storage |
+|---------|-----------|---------|
+| `FTS5Vectors` | Default (zero deps) | `vectors.db` SQLite |
+| `ChromaVectors` | When `chromadb` installed | `vectors/` directory |
+
+FTS5 backend uses 3× over-fetch then post-filters by metadata fields (wing, room, status, community).

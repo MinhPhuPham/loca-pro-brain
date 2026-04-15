@@ -196,14 +196,39 @@ class GraphStore:
 
     def _init_schema(self) -> None:
         self.conn.executescript(SCHEMA_SQL)
-        # Track schema version
+        # Track schema version + run migrations
         existing = self.conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-        if existing is None or existing < SCHEMA_VERSION:
+        if existing is None:
+            existing = 0
+        if existing < SCHEMA_VERSION:
+            self._run_migrations(existing)
             self.conn.execute(
                 "INSERT OR REPLACE INTO schema_version (version) VALUES (?)",
                 (SCHEMA_VERSION,),
             )
             self.conn.commit()
+
+    def _run_migrations(self, from_version: int) -> None:
+        """Run schema migrations incrementally."""
+        import logging
+        logger = logging.getLogger(__name__)
+
+        if from_version < 2:
+            # v2: added confidence to nodes/edges, flow_memberships, mtime
+            for stmt in [
+                "ALTER TABLE nodes ADD COLUMN confidence TEXT DEFAULT 'EXTRACTED'",
+                "ALTER TABLE edges ADD COLUMN confidence TEXT DEFAULT 'EXTRACTED'",
+                "ALTER TABLE file_meta ADD COLUMN mtime REAL",
+            ]:
+                try:
+                    self.conn.execute(stmt)
+                except Exception:
+                    pass  # Column may already exist
+            logger.info("Migrated graph.db to v2")
+
+        if from_version < 3:
+            # v3: future migrations go here
+            pass
 
     def close(self) -> None:
         if self._conn:
@@ -456,7 +481,9 @@ class GraphStore:
     def search_nodes(self, query: str, kind: str | None = None, limit: int = 20) -> list[Node]:
         """Full-text search on node names and qualified names."""
         # Sanitize FTS query
-        fts_query = " OR ".join(f'"{term}"' for term in query.split() if term)
+        from locapb.core.security import sanitize_fts_query
+        clean = sanitize_fts_query(query)
+        fts_query = " OR ".join(f'"{term}"' for term in clean.split() if term)
         if not fts_query:
             return []
 

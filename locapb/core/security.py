@@ -19,3 +19,27 @@ def is_safe_filename(name: str) -> bool:
     dangerous = {".", "..", "/", "\\", "\x00"}
     parts = name.split("/")
     return all(p not in dangerous and "\x00" not in p for p in parts)
+
+
+import re
+
+_FTS5_SPECIAL = re.compile(r'[*^"(){}[\]:;!@#$%&|<>~`]')
+
+
+def sanitize_fts_query(query: str) -> str:
+    """Sanitize user input for FTS5 search. Strips special operators."""
+    # Remove FTS5 operators and special characters
+    clean = _FTS5_SPECIAL.sub(" ", query)
+    # Remove FTS5 keywords
+    words = [w for w in clean.split() if w.upper() not in ("AND", "OR", "NOT", "NEAR")]
+    return " ".join(words)
+
+
+def sanitize_git_ref(ref: str) -> str:
+    """Sanitize git ref to prevent command injection. Only allows safe characters."""
+    # Git refs: alphanumeric, -, _, ., /, ~, ^, @
+    clean = re.sub(r"[^a-zA-Z0-9\-_./~^@]", "", ref)
+    # Prevent path traversal
+    if ".." in clean and "/" in clean:
+        clean = clean.replace("..", "")
+    return clean or "HEAD"

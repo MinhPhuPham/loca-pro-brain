@@ -87,6 +87,7 @@ def _store_parse_result(graph: GraphStore, result: ParseResult) -> None:
             params=node.params,
             return_type=node.return_type,
             modifiers=json.dumps(node.modifiers) if node.modifiers else None,
+            extra=json.dumps({"docstring": node.docstring}) if node.docstring else None,
         )
 
     # Edge weights per kind (from graphify + unified spec)
@@ -218,7 +219,7 @@ def _find_dependents(graph: GraphStore, changed_files: list[str], max_depth: int
     """Find files that depend on changed files (CRG pattern).
 
     When payment.py changes, files that import payment.py need re-parsing too.
-    Uses 2-hop reverse BFS on IMPORTS_FROM edges.
+    Uses 2-hop reverse BFS on IMPORTS_FROM, CALLS, and INHERITS edges.
     """
     dependents: set[str] = set()
     queue = list(changed_files)
@@ -234,7 +235,7 @@ def _find_dependents(graph: GraphStore, changed_files: list[str], max_depth: int
             importers = graph.conn.execute(
                 """SELECT DISTINCT substr(source_qualified, 1, instr(source_qualified || '::', '::') - 1) as src_file
                    FROM edges
-                   WHERE kind = 'IMPORTS_FROM'
+                   WHERE kind IN ('IMPORTS_FROM', 'CALLS', 'INHERITS')
                    AND (target_qualified LIKE ? OR target_qualified LIKE ?)
                 """,
                 (f"%{file_stem}%", f"%{file_path.split('/')[-1].split('.')[0]}%"),

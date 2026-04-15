@@ -40,6 +40,7 @@ class ParsedNode:
     params: str | None = None  # JSON
     return_type: str | None = None
     modifiers: list[str] = field(default_factory=list)
+    docstring: str | None = None  # First line of docstring
 
 
 @dataclass
@@ -91,6 +92,41 @@ def _is_test_function(name: str, config: LanguageConfig) -> bool:
         for p in config.test_patterns
         if not p.endswith("(") and "/" not in p and "." not in p
     )
+
+
+def _extract_docstring(node: tree_sitter.Node) -> str | None:
+    """Extract the first line of a function/class docstring.
+
+    Python: body → first expression_statement → string child
+    Other languages: body → first comment child
+    """
+    body = node.child_by_field_name("body")
+    if not body:
+        return None
+
+    for child in body.children:
+        # Python docstring: expression_statement containing a string literal
+        if child.type == "expression_statement":
+            for sub in child.children:
+                if sub.type == "string":
+                    text = _node_text(sub).strip("\"'").strip()
+                    # Get first line only
+                    first_line = text.split("\n")[0].strip()
+                    if first_line and len(first_line) > 3:
+                        return first_line[:200]
+            break  # Only check FIRST statement
+        # JS/TS/Swift/Kotlin: comment before body
+        elif child.type == "comment":
+            text = _node_text(child).strip("/*#/ \t\n")
+            first_line = text.split("\n")[0].strip()
+            if first_line and len(first_line) > 3:
+                return first_line[:200]
+            break
+        # If first child is not a docstring/comment, stop looking
+        elif child.type not in ("newline", "indent", "NEWLINE", "INDENT"):
+            break
+
+    return None
 
 
 def parse_file(file_path: Path, repo_root: Path) -> ParseResult | None:
@@ -347,6 +383,9 @@ def _extract_python_function(
     if any(_node_text(c) == "async" for c in node.children if c.type == "async"):
         modifiers.append("async")
 
+    # Extract docstring (first line of triple-quote string)
+    docstring = _extract_docstring(node)
+
     result.nodes.append(ParsedNode(
         qualified_name=qname,
         kind=kind,
@@ -357,6 +396,7 @@ def _extract_python_function(
         params=params,
         return_type=return_type,
         modifiers=modifiers,
+        docstring=docstring,
     ))
 
     # CONTAINS edge
@@ -675,6 +715,19 @@ def _extract_calls(
                         kind=side_effect,
                         line=line,
                     ))
+
+    # Detect raise/throw statements as RAISES side-effect edges
+    if node.type in ("raise_statement", "throw_statement"):
+        raised = _node_text(node).strip()
+        if raised:
+            exception_name = raised.split("(")[0].replace("raise ", "").replace("throw ", "").strip()
+            if exception_name and len(exception_name) > 1:
+                result.edges.append(ParsedEdge(
+                    source=parent_qname,
+                    target=exception_name,
+                    kind="RAISES",
+                    line=node.start_point[0] + 1,
+                ))
 
     for child in node.children:
         # Don't recurse into nested function/class definitions (they have their own scope)

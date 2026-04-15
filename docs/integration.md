@@ -5,8 +5,8 @@
 ### Primary (call `locapb_analyze` first)
 
 | Tool | Input | Returns |
-|------|-------|---------|
-| `locapb_analyze` | `task`, `files_hint?` | Full context: intent + graph + memory + skills (~320-2000 tokens) |
+|------|-------|---------| 
+| `locapb_analyze` | `task`, `files_hint?` | Full context: intent + graph + memory + skills (~320-800 tokens) |
 | `locapb_plan` | `task`, `size_override?` | Step-by-step plan with files, functions, risk per step |
 | `locapb_execute_step` | `plan_id`, `step_number` | Context for one plan step |
 | `locapb_status` | — | Workspace health: nodes, edges, decisions, patterns |
@@ -15,7 +15,7 @@
 ### Code Graph (9)
 
 | Tool | Input | Returns |
-|------|-------|---------|
+|------|-------|---------| 
 | `locapb_graph_search` | `pattern`, `kind?`, `limit?` | Nodes matching name |
 | `locapb_graph_impact` | `target`, `depth?`, `detail_level?` | Callers + callees + tests (blast radius) |
 | `locapb_graph_risk` | `target` | Risk score (0-1) with factors |
@@ -29,8 +29,8 @@
 ### Memory (6)
 
 | Tool | Input | Returns |
-|------|-------|---------|
-| `locapb_memory_search` | `query`, `top_k?` | L3 deep search (FTS + vector) |
+|------|-------|---------| 
+| `locapb_memory_search` | `query`, `top_k?` | L3 deep search (FTS5 + vector with RRF) |
 | `locapb_memory_decisions` | `category?` | Active decisions list |
 | `locapb_memory_facts` | `subject` | Current facts for a subject |
 | `locapb_memory_history` | `target`, `limit?` | Past prompts about a topic |
@@ -45,13 +45,22 @@
 | `locapb_remember` | `decision`, `category?`, `topic?` | Stores decision in memory + vector index |
 | `locapb_forget` | `decision_query` | Marks matching decisions as superseded |
 
-### Skills (3)
+### Auto-Generated Skills (3)
 
 | Tool | Input | Returns |
-|------|-------|---------|
+|------|-------|---------| 
 | `locapb_skill_read` | `path` | Content of a skill file |
 | `locapb_skill_list` | — | All skill files with token counts |
 | `locapb_skill_search` | `query` | Search across skills (weighted scoring) |
+
+### User Skills (4)
+
+| Tool | Input | Returns |
+|------|-------|---------| 
+| `locapb_uskill_list` | `language?` | Installed user skills (filter by language) |
+| `locapb_uskill_read` | `name`, `ref?` | SKILL.md content or a reference file |
+| `locapb_uskill_refs` | `name` | Available reference files for a skill |
+| `locapb_uskill_search` | `query` | Search installed skills by keyword |
 
 ### Workspace (4)
 
@@ -61,15 +70,6 @@
 | `locapb_update` | — | Incremental update |
 | `locapb_snapshot` | `label?` | Save context snapshot |
 | `locapb_config` | `key?`, `value?` | View/update config |
-
-### Skills Control (4)
-
-| Tool | Input | Returns |
-|------|-------|---------|
-| `locapb_uskill_list` | `language?` | Installed user skills (filter by language) |
-| `locapb_uskill_read` | `name`, `ref?` | SKILL.md content or a reference file |
-| `locapb_uskill_refs` | `name` | Available reference files for a skill |
-| `locapb_uskill_search` | `query` | Search installed skills by keyword |
 
 ## Agent Setup
 
@@ -162,7 +162,7 @@ api_key_env = "OPENROUTER_API_KEY"
 ## Hook Events
 
 | Event | When | What locapb does |
-|-------|------|-----------------|
+|-------|------|-----------------| 
 | PreToolUse (Read/Edit/Grep) | Before file access | Inject graph context (callers, risk, tests) |
 | PostToolUse (Bash) | After git commit/merge | Trigger incremental learning |
 | Stop | Session ends | Full `learn_from_changes` pipeline |
@@ -172,7 +172,7 @@ api_key_env = "OPENROUTER_API_KEY"
 ### Core Commands
 
 | Command | Description |
-|---------|------------|
+|---------|------------| 
 | `locapb init` | Initialize workspace (detects git root, creates data dirs) |
 | `locapb build` | Full build: parse → resolve → communities → risk → flows → skills |
 | `locapb update` | Incremental: re-parse only changed files (via git diff) |
@@ -187,7 +187,7 @@ api_key_env = "OPENROUTER_API_KEY"
 ### Hooks Subcommands
 
 | Command | Description |
-|---------|------------|
+|---------|------------| 
 | `locapb hooks install` | Install hooks for Claude Code (PreToolUse/PostToolUse/Stop + MCP) |
 | `locapb hooks codex` | Install for Codex (.codex/config.toml + AGENTS.md) |
 | `locapb hooks cursor` | Install for Cursor (.cursor/mcp.json + .cursorrules) |
@@ -196,7 +196,7 @@ api_key_env = "OPENROUTER_API_KEY"
 ### Skills Subcommands
 
 | Command | Description |
-|---------|------------|
+|---------|------------| 
 | `locapb skills sync` | Clone/update claude-skills repo + auto-index |
 | `locapb skills suggest` | Match project against 195 skills (keyword or `--use-llm`) |
 | `locapb skills install <source>` | Install from GitHub repo or local path (`-l` for language) |
@@ -205,3 +205,20 @@ api_key_env = "OPENROUTER_API_KEY"
 | `locapb skills read <name>` | Read SKILL.md (or `--ref <name>` for a reference file) |
 | `locapb skills refs <name>` | List available reference files |
 | `locapb skills update [name]` | Update one or all skills from source (git pull) |
+
+## LLM Provider Chain (`core/providers.py`)
+
+Tries providers in order until one succeeds:
+
+```
+1. Ollama (local) → http://localhost:11434 → llama3.2:3b
+2. LM Studio (local) → http://localhost:1234/v1
+3. OpenRouter (cloud) → via API key
+4. Direct API (any OpenAI-compatible endpoint)
+5. None → rule-based analysis only (no LLM features)
+```
+
+All providers implement:
+- `complete(prompt, max_tokens)` → text response
+- `summarize(text, max_tokens)` → summary
+- Health check with timeout (5s)

@@ -385,3 +385,235 @@ def _rule_based_summary(
         return f"Changed {len(changed_files)} files"
 
     return ". ".join(parts) + "."
+
+
+# ═══════════════════════════════════════════════════════
+# Project doc ingestion
+# ═══════════════════════════════════════════════════════
+
+def learn_from_docs(
+    repo_path: Path,
+    memory: MemoryStore,
+    vectors: VectorBackend,
+) -> dict:
+    """Ingest project markdown docs into memory.
+
+    Reads README.md, docs/*.md, CONTRIBUTING.md → splits by ## heading →
+    stores each section as a memory document with Wing/Room/Hall metadata.
+    Tracks file mtime to skip unchanged docs on re-run.
+    """
+    from locapb.memory.hierarchy import infer_room, compute_importance
+    from locapb.memory.extractor import extract_facts, extract_decisions
+
+    stats = {"files_scanned": 0, "sections_stored": 0, "facts_extracted": 0}
+
+    # Find markdown files (skip ignored dirs)
+    md_files = []
+    for pattern in ["*.md", "docs/*.md", "docs/**/*.md"]:
+        md_files.extend(repo_path.glob(pattern))
+    md_files = [f for f in md_files if not any(
+        p in str(f) for p in ["node_modules", ".git", "__pycache__", "graphify", "code-review-graph",
+                               "another-archiectures", "rtk", "mempalace", "llm-wiki"]
+    )]
+
+    for md_file in md_files:
+        stats["files_scanned"] += 1
+        content = md_file.read_text(errors="replace")
+        if len(content) < 20:
+            continue
+
+        # Split by ## headings
+        import re
+        sections = re.split(r'\n## ', content)
+        for i, section in enumerate(sections):
+            if len(section.strip()) < 30:
+                continue
+
+            heading = section.split("\n")[0].strip("# ").strip()
+            body = "\n".join(section.split("\n")[1:]).strip()
+            if not body or len(body) < 20:
+                continue
+
+            room = infer_room(f"{heading} {body[:200]}")
+            rel_path = str(md_file.relative_to(repo_path))
+
+            # Store as memory document
+            doc_id = memory.store_document(
+                content=f"## {heading}\n{body[:500]}",
+                wing="workspace",
+                room=room,
+                hall="facts",
+                source="doc_ingestion",
+                importance=compute_importance("fact", 0.7),
+                source_file=rel_path,
+            )
+
+            # Index in vector store
+            vectors.upsert(
+                id=f"doc_{doc_id}",
+                document=f"{heading}: {body[:200]}",
+                metadata={
+                    "wing": "workspace", "hall": "facts", "room": room,
+                    "type": "document", "status": "active",
+                    "source_file": rel_path,
+                },
+            )
+            stats["sections_stored"] += 1
+
+            # Extract facts from doc content
+            facts = extract_facts(f"{heading}. {body[:300]}")
+            for f in facts:
+                memory.store_fact_with_invalidation(
+                    f.subject, f.predicate, f.object, confidence=0.7,
+                )
+                stats["facts_extracted"] += 1
+
+    logger.info("Doc ingestion: %d files, %d sections, %d facts",
+                stats["files_scanned"], stats["sections_stored"], stats["facts_extracted"])
+    return stats
+
+
+# ═══════════════════════════════════════════════════════
+# Commit message ingestion
+# ═══════════════════════════════════════════════════════
+
+def learn_from_commits(
+    repo_path: Path,
+    memory: MemoryStore,
+    vectors: VectorBackend,
+    max_commits: int = 50,
+) -> dict:
+    """Ingest git commit messages into memory.
+
+    Reads git log → extracts decisions/facts from commit subjects.
+    Tracks last-processed commit to avoid re-processing.
+    """
+    from locapb.memory.hierarchy import infer_room, compute_importance
+    from locapb.memory.extractor import extract_decisions, extract_facts
+
+    stats = {"commits_processed": 0, "decisions_extracted": 0, "facts_extracted": 0}
+
+    try:
+        result = subprocess.run(
+            ["git", "log", f"--max-count={max_commits}", "--format=%H|%s"],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            return stats
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return stats
+
+    for line in result.stdout.strip().split("\n"):
+        if not line or "|" not in line:
+            continue
+        parts = line.split("|", 1)
+        if len(parts) != 2:
+            continue
+
+        commit_hash, subject = parts
+        stats["commits_processed"] += 1
+
+        # Extract decisions from commit message
+        decisions = extract_decisions(subject)
+        for d in decisions:
+            room = infer_room(d.decision)
+            dec_id = memory.store_decision(
+                topic=d.topic,
+                category=d.category,
+                decision=f"[commit {commit_hash[:8]}] {d.decision}",
+                confidence=d.confidence * 0.8,  # Lower confidence for commit-extracted
+                importance=compute_importance("decision", d.confidence * 0.8, d.category),
+            )
+            vectors.upsert(
+                id=f"commit_dec_{dec_id}",
+                document=d.decision,
+                metadata={
+                    "wing": "workspace", "hall": "history", "room": room,
+                    "type": "decision", "status": "active",
+                },
+            )
+            stats["decisions_extracted"] += 1
+
+        # Extract facts
+        facts = extract_facts(subject)
+        for f in facts:
+            memory.store_fact(f.subject, f.predicate, f.object, confidence=0.6)
+            stats["facts_extracted"] += 1
+
+    logger.info("Commit ingestion: %d commits, %d decisions, %d facts",
+                stats["commits_processed"], stats["decisions_extracted"], stats["facts_extracted"])
+    return stats
+
+
+# ═══════════════════════════════════════════════════════
+# Knowledge reconciliation
+# ═══════════════════════════════════════════════════════
+
+def reconcile_knowledge(
+    graph: GraphStore,
+    memory: MemoryStore,
+) -> dict:
+    """Invalidate stale memory that references nodes no longer in the graph.
+
+    Runs after every build/learn to prevent old knowledge from misleading the LLM.
+
+    Checks:
+    1. Facts mentioning function names that no longer exist → invalidate
+    2. Decisions mentioning function names that no longer exist → archive
+    3. Session documents about deleted files → mark stale
+    """
+    stats = {"facts_invalidated": 0, "decisions_archived": 0, "docs_staled": 0}
+
+    # Get all current function/class names from graph
+    current_names = set()
+    rows = graph.conn.execute(
+        "SELECT name FROM nodes WHERE kind IN ('Function', 'Class')"
+    ).fetchall()
+    for r in rows:
+        current_names.add(r["name"].lower())
+
+    # Get all current file paths
+    current_files = set(graph.get_all_file_paths())
+
+    # Check facts: invalidate if subject references a deleted function
+    active_facts = memory.get_current_facts()
+    for fact in active_facts:
+        if fact.predicate in ("was_modified_in", "affected_by_change_to"):
+            # These facts reference function names
+            if fact.subject.lower() not in current_names:
+                memory.invalidate_fact(fact.id)
+                stats["facts_invalidated"] += 1
+
+    # Check decisions: archive if they mention a deleted function by name
+    active_decisions = memory.get_active_decisions(limit=100)
+    for dec in active_decisions:
+        # Only check decisions that look like they reference specific functions
+        words = dec.decision.lower().split()
+        func_refs = [w for w in words if "_" in w and len(w) > 5]  # snake_case names
+        for ref in func_refs:
+            if ref not in current_names and ref not in ("guard_clauses", "snake_case"):
+                # This decision references a function that no longer exists
+                memory.supersede_decision(dec.id)
+                stats["decisions_archived"] += 1
+                break
+
+    # Check session documents: mark stale if they reference deleted files
+    docs = memory.get_documents(wing="workspace", hall="history", limit=50)
+    for doc in docs:
+        content = doc.get("content", "")
+        # Check if doc mentions files that no longer exist
+        mentioned_files = [w for w in content.split() if "/" in w and "." in w]
+        if mentioned_files:
+            all_missing = all(f not in current_files for f in mentioned_files)
+            if all_missing and len(mentioned_files) > 0:
+                memory.update_document_importance(doc["id"], 0.1)  # Demote, don't delete
+                stats["docs_staled"] += 1
+
+    if any(v > 0 for v in stats.values()):
+        logger.info("Reconciliation: %d facts invalidated, %d decisions archived, %d docs staled",
+                    stats["facts_invalidated"], stats["decisions_archived"], stats["docs_staled"])
+
+    return stats

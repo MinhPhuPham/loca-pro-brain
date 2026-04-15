@@ -145,10 +145,19 @@ def _format_graph(impact: ImpactResult, intent: Intent, max_tokens: int) -> str:
     """Format graph context as markdown."""
     lines = ["## Code Context"]
 
-    # Targets
+    # Targets (with docstring if available)
     for n in impact.seeds[:5]:
+        desc = ""
+        if n.extra:
+            try:
+                import json as _json
+                extra = _json.loads(n.extra) if isinstance(n.extra, str) else n.extra
+                if extra and extra.get("docstring"):
+                    desc = f" — {extra['docstring']}"
+            except (ValueError, TypeError):
+                pass
         lines.append(f"**{n.name}** ({n.kind}) — `{n.file_path}:{n.line_start}-{n.line_end}` "
-                    f"risk: {n.risk_score:.2f}")
+                    f"risk: {n.risk_score:.2f}{desc}")
 
     # Callers
     if impact.backward:
